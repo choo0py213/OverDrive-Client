@@ -1,0 +1,30 @@
+[package]
+name = "overdrive-client"
+version = "0.7.0"
+edition = "2021"
+description = "OverDrive Client - a Minecraft: Java Edition launcher written in Rust"
+
+[dependencies]
+# window + drawing for the launcher screen
+macroquad = "0.4"
+# talking to Microsoft, Xbox and Mojang (uses Windows' own TLS, no C compiler needed)
+ureq = { version = "2.12", default-features = false, features = ["json", "native-tls"] }
+native-tls = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# pictures of mods / packs / instances (png, jpg, webp, gif)
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# "choose a file" windows for uploads and instance pictures
+rfd = "0.14"
+# unzipping native files for old versions like 1.8.9
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Newer schannel needs a tool (dlltool) the GNU Rust toolchain doesn't have, so stay on this one
+[target.'cfg(windows)'.dependencies]
+schannel = "=0.1.27"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

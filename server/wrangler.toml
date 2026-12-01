@@ -1,0 +1,9 @@
+# Only needed if you deploy with the Wrangler command line tool.
+# (The setup guide shows how to do it in the Cloudflare website instead.)
+name = "overdrive-shop"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[[kv_namespaces]]
+binding = "SHOP"
+id = "PUT_YOUR_KV_NAMESPACE_ID_HERE"

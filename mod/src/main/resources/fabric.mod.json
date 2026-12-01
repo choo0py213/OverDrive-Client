@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "overdrive",
+  "version": "${version}",
+  "name": "OverDrive Client",
+  "description": "The OverDrive in-game menu and HUD. Press Right Shift in-game.",
+  "authors": ["Choo0py", "Pomlo_"],
+  "license": "All-Rights-Reserved",
+  "icon": "assets/overdrive/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.overdrive.client.OverDriveClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OverDrive Client: a fast Minecraft launcher</title>
+<meta name="description" content="OverDrive Client: a fast Minecraft: Java Edition launcher with an in-game menu, FPS boost, mods, shaders, skins and more. Made by Choo0py and Pomlo_.">
+<meta property="og:title" content="OverDrive Client">
+<meta property="og:description" content="A fast Minecraft launcher with its own in-game menu, FPS boost, mods, shaders and skins.">
+<meta property="og:image" content="launcher.jpg">
+<meta name="theme-color" content="#b35cf2">
+<link rel="icon" href="favicon.png">
+<style>
+  :root {
+    --bg: #0d0816;
+    --bg2: #150d22;
+    --panel: rgba(42, 28, 64, .55);
+    --panel-solid: #22163a;
+    --line: rgba(179, 92, 242, .22);
+    --text: #f2ecfa;
+    --muted: #a597bd;
+    --pink: #f07cd8;
+    --purple: #b35cf2;
+    --grad: linear-gradient(120deg, var(--pink), var(--purple));
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    color: var(--text);
+    background:
+      radial-gradient(900px 500px at 15% -10%, rgba(179, 92, 242, .28), transparent 60%),
+      radial-gradient(800px 500px at 100% 10%, rgba(240, 124, 216, .16), transparent 60%),
+      var(--bg);
+    line-height: 1.55;
+  }
+  a { color: inherit; }
+  .wrap { width: min(1120px, 100% - 40px); margin: 0 auto; }
+
+  /* nav */
+  nav {
+    position: sticky; top: 0; z-index: 10;
+    backdrop-filter: blur(14px);
+    background: rgba(13, 8, 22, .72);
+    border-bottom: 1px solid var(--line);
+  }
+  nav .wrap { display: flex; align-items: center; gap: 22px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 700; font-size: 19px; }
+  .brand img { height: 34px; }
+  .brand span b { color: var(--pink); }
+  .beta { font-size: 11px; font-weight: 800; letter-spacing: .06em; padding: 4px 9px; border-radius: 99px; background: var(--grad); color: #fff; }
+  nav .links { margin-left: auto; display: flex; gap: 20px; font-size: 15px; }
+  nav .links a { text-decoration: none; color: var(--muted); }
+  nav .links a:hover { color: var(--text); }
+  @media (max-width: 720px) { nav .links a:not(.keep) { display: none; } }
+
+  /* buttons */
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 14px 24px; border-radius: 12px; font-weight: 700; font-size: 16px;
+    text-decoration: none; border: 1px solid transparent; cursor: pointer;
+    transition: transform .12s ease, box-shadow .2s ease, background .2s;
+  }
+  .btn:hover { transform: translateY(-1px); }
+  .btn.primary { background: var(--grad); color: #fff; box-shadow: 0 10px 30px rgba(179, 92, 242, .35); }
+  .btn.primary:hover { box-shadow: 0 14px 38px rgba(240, 124, 216, .45); }
+  .btn.ghost { background: var(--panel); border-color: var(--line); }
+  .btn svg { width: 20px; height: 20px; }
+
+  /* hero */
+  .hero { padding: 72px 0 40px; display: grid; grid-template-columns: 1.1fr .9fr; gap: 40px; align-items: center; }
+  .hero h1 { font-size: clamp(40px, 6vw, 64px); line-height: 1.04; margin: 14px 0 16px; letter-spacing: -.02em; }
+  .hero h1 em { font-style: normal; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .hero p.lead { font-size: 19px; color: var(--muted); max-width: 34em; margin: 0 0 26px; }
+  .hero .cta { display: flex; gap: 12px; flex-wrap: wrap; }
+  .hero .meta { margin-top: 14px; font-size: 14px; color: var(--muted); min-height: 1.5em; }
+  .hero .logo-big { justify-self: center; width: min(360px, 80%); filter: drop-shadow(0 20px 60px rgba(179, 92, 242, .45)); }
+  .tag { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; color: var(--pink); background: rgba(240, 124, 216, .1); border: 1px solid rgba(240, 124, 216, .3); padding: 5px 12px; border-radius: 99px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #5df28c; box-shadow: 0 0 10px #5df28c; }
+  @media (max-width: 860px) { .hero { grid-template-columns: 1fr; padding-top: 40px; } .hero .logo-big { display: none; } }
+
+  /* screenshot */
+  .shot { margin: 10px auto 70px; border-radius: 18px; overflow: hidden; border: 1px solid var(--line); box-shadow: 0 30px 80px rgba(0, 0, 0, .55), 0 0 0 6px rgba(179, 92, 242, .06); }
+  .shot img { display: block; width: 100%; height: auto; }
+
+  section { padding: 30px 0 60px; }
+  h2 { font-size: 34px; margin: 0 0 8px; letter-spacing: -.01em; }
+  .sub { color: var(--muted); margin: 0 0 30px; font-size: 17px; }
+
+  /* features */
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px; }
+  .card .ico { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: rgba(179, 92, 242, .18); color: var(--pink); margin-bottom: 14px; }
+  .card .ico svg { width: 22px; height: 22px; }
+  .card h3 { margin: 0 0 6px; font-size: 18px; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+
+  /* in-game menu */
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 34px; align-items: center; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { font-size: 14px; padding: 6px 12px; border-radius: 99px; background: var(--panel-solid); border: 1px solid var(--line); }
+  .chip.on { border-color: rgba(240, 124, 216, .55); color: #fff; background: rgba(240, 124, 216, .14); }
+  kbd { font-family: inherit; font-size: 13px; font-weight: 700; padding: 3px 8px; border-radius: 6px; background: #2c1d46; border: 1px solid #47326c; border-bottom-width: 3px; }
+  .mock {
+    background: rgba(26, 16, 41, .94); border: 1px solid rgba(179, 92, 242, .4); border-radius: 10px; padding: 16px;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, .5); font-family: "Minecraft", "Segoe UI", sans-serif;
+  }
+  .mock .top { height: 3px; background: var(--grad); margin: -16px -16px 14px; border-radius: 10px 10px 0 0; }
+  .mock .title { font-weight: 800; letter-spacing: .04em; } .mock .title b { color: var(--pink); }
+  .mock .tabs { display: flex; gap: 6px; margin: 10px 0 12px; font-size: 12px; }
+  .mock .tabs span { padding: 3px 10px; border-radius: 4px; background: #2a1c40; } .mock .tabs span.act { background: var(--grad); }
+  .mock .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .mock .tile { background: #2a1c40; border-radius: 4px; padding: 8px; font-size: 12px; min-height: 58px; position: relative; }
+  .mock .tile.on { outline: 1px solid rgba(240, 124, 216, .7); }
+  .mock .tile i { position: absolute; left: 8px; bottom: 7px; font-style: normal; font-size: 9px; font-weight: 800; padding: 1px 6px; border-radius: 3px; background: #4a3868; color: var(--muted); }
+  .mock .tile.on i { background: var(--grad); color: #fff; }
+
+  /* steps */
+  .steps { counter-reset: s; display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  @media (max-width: 800px) { .steps { grid-template-columns: 1fr; } }
+  .step { counter-increment: s; position: relative; padding-top: 54px; }
+  .step::before { content: counter(s); position: absolute; top: 20px; left: 22px; width: 26px; height: 26px; border-radius: 50%; background: var(--grad); display: grid; place-items: center; font-weight: 800; font-size: 14px; }
+
+  /* updates */
+  .updates { display: grid; gap: 12px; }
+  .update { display: flex; gap: 16px; align-items: center; justify-content: space-between; }
+  .update .v { font-weight: 700; }
+  .update .when { color: var(--muted); font-size: 14px; white-space: nowrap; }
+  .update a { text-decoration: none; }
+  .update a:hover .v { color: var(--pink); }
+  .latest { font-size: 11px; font-weight: 800; letter-spacing: .05em; color: var(--pink); margin-left: 8px; }
+  .muted { color: var(--muted); }
+
+  /* faq */
+  details { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; margin-bottom: 10px; }
+  summary { cursor: pointer; font-weight: 700; }
+  details p { color: var(--muted); margin: 10px 0 2px; }
+
+  footer { border-top: 1px solid var(--line); padding: 30px 0 50px; color: var(--muted); font-size: 14px; }
+  footer .wrap { display: flex; gap: 20px; justify-content: space-between; flex-wrap: wrap; }
+  footer b { color: var(--text); }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="logo.png" alt=""><span><b>OverDrive</b> Client</span><span class="beta">BETA</span></a>
+    <div class="links">
+      <a href="#features">Features</a>
+      <a href="#ingame">In-game menu</a>
+      <a href="#updates">Updates</a>
+      <a href="#" class="keep github-link">GitHub</a>
+      <a href="#download" class="keep">Download</a>
+    </div>
+  </div>
+</nav>
+
+<header class="wrap hero" id="download">
+  <div>
+    <span class="tag"><span class="dot"></span><span id="ver-tag">Free download for Windows</span></span>
+    <h1>Minecraft, but in <em>OverDrive</em>.</h1>
+    <p class="lead">A fast Minecraft: Java Edition launcher with its own in-game menu, an automatic FPS boost, mods, shaders, texture packs and skins, all in one purple package.</p>
+    <div class="cta">
+      <a class="btn primary download-link" href="#">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0-5-5m5 5 5-5M4 19h16"/></svg>
+        Download for Windows
+      </a>
+      <a class="btn ghost github-link" href="#">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+        View on GitHub
+      </a>
+    </div>
+    <div class="meta" id="dl-meta">Windows 10 / 11 · needs Minecraft: Java Edition</div>
+  </div>
+  <img class="logo-big" src="logo.png" alt="OverDrive logo">
+</header>
+
+<div class="wrap shot"><img src="launcher.jpg" alt="The OverDrive Client launcher home page" loading="lazy"></div>
+
+<section id="features" class="wrap">
+  <h2>Everything in one launcher</h2>
+  <p class="sub">Log in with Microsoft, pick a version and press Play. OverDrive does the rest.</p>
+  <div class="grid">
+    <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg></div>
+      <h3>Automatic FPS boost</h3><p>Sodium, Lithium, FerriteCore, Entity Culling and more get added for you, so the game just runs faster.</p></div>
+    <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 9h4M7 13h7"/></svg></div>
+      <h3>Its own in-game menu</h3><p>Press <kbd>Right Shift</kbd> in-game for the OverDrive menu: 39 HUD parts and features you can turn on and drag around.</p></div>
+    <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div>
+      <h3>Mods, shaders &amp; packs</h3><p>Browse Modrinth right in the launcher: mods, shaders, texture packs and data packs, with pictures. One click to add.</p></div>
+    <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="7" r="4"/><path d="M4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1"/></svg></div>
+      <h3>Skins &amp; capes</h3><p>Upload a new skin, switch between classic and slim arms, and wear any Minecraft cape you own.</p></div>
+    <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
+      <h3>Instances</h3><p>Keep separate setups with their own name, picture, Minecraft version and mods, and switch between them.</p></div>
+    <div class="card"><div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v3m0 12v3M3 12h3m12 0h3"/><circle cx="12" cy="12" r="4"/></svg></div>
+      <h3>Always up to date</h3><p>The launcher tells you when a new version is out. This page and the download update by themselves.</p></div>
+  </div>
+</section>
+
+<section id="ingame" class="wrap">
+  <div class="split">
+    <div>
+      <h2>Press <kbd>Right Shift</kbd> in-game</h2>
+      <p class="sub">Your own OverDrive menu, right inside Minecraft. Turn things on, then use <b>Edit HUD layout</b> to drag them anywhere.</p>
+      <div class="chips">
+        <span class="chip on">FPS</span><span class="chip on">CPS</span><span class="chip on">Keystrokes</span><span class="chip on">Armour</span>
+        <span class="chip on">Potions</span><span class="chip on">Coordinates</span><span class="chip on">Saturation</span><span class="chip">Compass</span>
+        <span class="chip">Zoom</span><span class="chip">Toggle Sprint</span><span class="chip">Fullbright</span><span class="chip">Custom crosshair</span>
+        <span class="chip">Speed</span><span class="chip">Health</span><span class="chip">Biome</span><span class="chip">Light level</span>
+        <span class="chip">Ping</span><span class="chip">Server</span><span class="chip">Players online</span><span class="chip">Nether coords</span>
+        <span class="chip">Attack cooldown</span><span class="chip">Totems</span><span class="chip">Arrows</span><span class="chip">Looking at</span>
+        <span class="chip">Day counter</span><span class="chip">Game time</span><span class="chip">Weather</span><span class="chip">+ more</span>
+      </div>
+      <p class="muted" style="margin-top:16px;font-size:14px">The in-game menu works on Minecraft 1.21.11 with Fabric.</p>
+    </div>
+    <div class="mock" aria-hidden="true">
+      <div class="top"></div>
+      <div class="title"><b>OVERDRIVE</b> CLIENT</div>
+      <div class="tabs"><span class="act">All</span><span>HUD</span><span>Player</span><span>World</span><span>Features</span></div>
+      <div class="tiles">
+        <div class="tile on">FPS<i>ON</i></div><div class="tile on">CPS<i>ON</i></div><div class="tile on">Keystrokes<i>ON</i></div><div class="tile">Compass<i>OFF</i></div>
+        <div class="tile on">Armour<i>ON</i></div><div class="tile on">Potions<i>ON</i></div><div class="tile">Zoom<i>OFF</i></div><div class="tile">Fullbright<i>OFF</i></div>
+        <div class="tile">Speed<i>OFF</i></div><div class="tile on">Saturation<i>ON</i></div><div class="tile">Biome<i>OFF</i></div><div class="tile">Crosshair<i>OFF</i></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>Skins without leaving the launcher</h2>
+  <p class="sub">Change your look in a couple of clicks. It shows up next time you join a world or server.</p>
+  <div class="shot" style="margin-bottom:0"><img src="skins.jpg" alt="The Skins page in OverDrive Client" loading="lazy"></div>
+</section>
+
+<section class="wrap">
+  <h2>How to install</h2>
+  <p class="sub">Takes about a minute.</p>
+  <div class="steps">
+    <div class="card step"><h3>Download &amp; extract</h3><p>Download the zip, right-click it and choose <b>Extract All</b>.</p></div>
+    <div class="card step"><h3>Open OverDrive</h3><p>Open <b>OverDrive Client.exe</b>. If Windows says "Windows protected your PC", click <b>More info → Run anyway</b>.</p></div>
+    <div class="card step"><h3>Log in &amp; play</h3><p>Log in with the Microsoft account that owns Minecraft: Java Edition, then press <b>Play</b>.</p></div>
+  </div>
+</section>
+
+<section id="updates" class="wrap">
+  <h2>Updates</h2>
+  <p class="sub">New versions show up here automatically.</p>
+  <div class="updates" id="updates-list">
+    <div class="card muted">Loading updates…</div>
+  </div>
+</section>
+
+<section class="wrap">
+  <h2>Questions</h2>
+  <details><summary>Is it free?</summary><p>Yes. OverDrive Client is free. You need your own copy of Minecraft: Java Edition.</p></details>
+  <details><summary>Why does Windows or my antivirus warn me?</summary><p>OverDrive is new and isn't code-signed yet, so Windows doesn't know it. The launcher downloads Minecraft, Java and mods, which can look unusual to antivirus programs. All the code is public on GitHub, and every download is built by GitHub from that code.</p></details>
+  <details><summary>Is my Microsoft account safe?</summary><p>You log in on Microsoft's own page. OverDrive never sees your password, and your login stays on your PC.</p></details>
+  <details><summary>Which Minecraft versions work?</summary><p>Any Minecraft: Java Edition release. The OverDrive in-game menu currently works on 1.21.11 with Fabric.</p></details>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div>Made by <b>Choo0py</b> and <b>Pomlo_</b> · <a class="github-link" href="#">GitHub</a></div>
+    <div>OverDrive Client is not affiliated with Mojang or Microsoft. Minecraft is a trademark of Mojang Studios.</div>
+  </div>
+</footer>
+
+<script>
+  // Works out the GitHub project from the website address (owner.github.io/repo),
+  // so the download and the update list always point at the newest release.
+  (function () {
+    var owner = (location.hostname.match(/^([^.]+)\.github\.io$/i) || [])[1] || "";
+    var repo = (location.pathname.split("/").filter(Boolean)[0]) || "overdrive-client";
+    var base = owner ? "https://github.com/" + owner + "/" + repo : "";
+    var zip = base ? base + "/releases/latest/download/OverDrive-Client-Windows.zip" : "#";
+
+    document.querySelectorAll(".download-link").forEach(function (a) { a.href = zip; });
+    document.querySelectorAll(".github-link").forEach(function (a) { a.href = base || "#"; });
+    if (!owner) return;
+
+    function fmtDate(s) {
+      return new Date(s).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+    }
+
+    fetch("https://api.github.com/repos/" + owner + "/" + repo + "/releases?per_page=8", {
+      headers: { Accept: "application/vnd.github+json" }
+    })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (releases) {
+        releases = releases.filter(function (r) { return !r.draft && !r.prerelease; });
+        var list = document.getElementById("updates-list");
+        list.textContent = "";
+        if (!releases.length) {
+          var empty = document.createElement("div");
+          empty.className = "card muted";
+          empty.textContent = "The first release is on its way.";
+          list.appendChild(empty);
+          return;
+        }
+        var newest = releases[0];
+        var asset = (newest.assets || []).find(function (a) { return a.name === "OverDrive-Client-Windows.zip"; });
+        var mb = asset ? " · " + (asset.size / 1048576).toFixed(1) + " MB" : "";
+        document.getElementById("ver-tag").textContent = "Latest: " + (newest.name || newest.tag_name);
+        document.getElementById("dl-meta").textContent =
+          "Windows 10 / 11 · updated " + fmtDate(newest.published_at) + mb + " · needs Minecraft: Java Edition";
+
+        releases.forEach(function (r, i) {
+          var row = document.createElement("a");
+          row.className = "card update";
+          row.href = r.html_url;
+          var left = document.createElement("div");
+          var v = document.createElement("span");
+          v.className = "v";
+          v.textContent = r.name || r.tag_name;
+          left.appendChild(v);
+          if (i === 0) {
+            var l = document.createElement("span");
+            l.className = "latest";
+            l.textContent = "LATEST";
+            left.appendChild(l);
+          }
+          var when = document.createElement("span");
+          when.className = "when";
+          when.textContent = fmtDate(r.published_at);
+          row.appendChild(left);
+          row.appendChild(when);
+          list.appendChild(row);
+        });
+      })
+      .catch(function () {
+        var list = document.getElementById("updates-list");
+        list.textContent = "";
+        var a = document.createElement("a");
+        a.className = "card";
+        a.href = base + "/releases";
+        a.textContent = "See all updates on GitHub →";
+        list.appendChild(a);
+      });
+  })();
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+# build output
+/target
+/download
+/mod/build
+/mod/.gradle
+/mod/run
+*.log
+build-log.txt
+mod-build-log.txt
+
+# editor / OS junk
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
