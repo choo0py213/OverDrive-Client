@@ -110,6 +110,12 @@ if errorlevel 1 git remote add origin "https://github.com/%GHUSER%/%REPO%.git"
 echo Uploading...
 git push -u origin main
 if errorlevel 1 (
+    rem GitHub has something we don't (like a README made on the website): merge it in, keep our files
+    echo Merging in what's already on GitHub...
+    git pull --no-rebase --allow-unrelated-histories -X ours --no-edit origin main
+    git push -u origin main
+)
+if errorlevel 1 (
     echo.
     echo Upload failed. Ask Claude what the message above means.
     pause
