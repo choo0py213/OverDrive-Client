@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -480,7 +480,22 @@ pub fn launch(
         ),
     };
 
-    let mut args: Vec<String> = vec![format!("-Xmx{ram_mb}M"), "-Xms1G".to_string()];
+    // Java tuned for smooth FPS: G1 garbage collector with short pauses, so the game
+    // doesn't stutter when it cleans up memory.
+    let mut args: Vec<String> = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{}M", (ram_mb / 2).clamp(1024, 4096))];
+    for flag in [
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+UseG1GC",
+        "-XX:G1NewSizePercent=20",
+        "-XX:G1ReservePercent=20",
+        "-XX:MaxGCPauseMillis=50",
+        "-XX:G1HeapRegionSize=32M",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:+DisableExplicitGC",
+        "-XX:+UseStringDeduplication",
+    ] {
+        args.push(flag.to_string());
+    }
     args.extend(jvm_args.iter().map(|a| fill(a.as_str())));
     args.extend(fabric_jvm.iter().map(|a| fill(a.as_str())));
     args.push(main_class);
@@ -491,11 +506,52 @@ pub fn launch(
     report(format!("Starting Minecraft {version_id}..."), None);
     let log = File::create(base.join("overdrive-game.log")).map_err(|e| e.to_string())?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
-    Command::new(&java)
-        .args(&args)
-        .current_dir(&game_dir)
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err))
-        .spawn()
-        .map_err(|e| format!("Couldn't start Java: {e}"))
+    let mut cmd = Command::new(&java);
+    cmd.args(&args).current_dir(&game_dir).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+    #[cfg(windows)]
+    {
+        // a bit more CPU time for Minecraft than other programs get
+        use std::os::windows::process::CommandExt;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        cmd.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+    cmd.spawn().map_err(|e| format!("Couldn't start Java: {e}"))
+}
+
+/// Max FPS game settings (options.txt in the instance folder).
+/// The first time: a full FPS setup. After that only the frame limit and VSync are kept
+/// unlimited / off, so your own changes (render distance, graphics...) stay.
+pub fn apply_fps_settings(game_dir: &Path) {
+    let file = game_dir.join("options.txt");
+    let marker = game_dir.join("overdrive-fps-settings");
+    let first_time = !marker.exists();
+    let mut want: Vec<(&str, &str)> = vec![("maxFps", "260"), ("enableVsync", "false")];
+    if first_time {
+        want.extend([
+            ("graphicsMode", "0"),         // Fast
+            ("renderDistance", "10"),
+            ("simulationDistance", "8"),
+            ("particles", "1"),            // Decreased
+            ("renderClouds", "\"false\""),
+            ("entityShadows", "false"),
+            ("biomeBlendRadius", "0"),
+            ("ao", "false"),               // smooth lighting off
+            ("mipmapLevels", "2"),
+            ("entityDistanceScaling", "0.75"),
+            ("prioritizeChunkUpdates", "0"),
+        ]);
+    }
+    let old = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut lines: Vec<String> = old.lines().map(str::to_string).collect();
+    for (key, value) in &want {
+        let prefix = format!("{key}:");
+        match lines.iter_mut().find(|l| l.starts_with(&prefix)) {
+            Some(l) => *l = format!("{key}:{value}"),
+            None => lines.push(format!("{key}:{value}")),
+        }
+    }
+    let _ = std::fs::create_dir_all(game_dir);
+    if std::fs::write(&file, lines.join("\n") + "\n").is_ok() && first_time {
+        let _ = std::fs::write(&marker, "OverDrive set the Max FPS settings once. Delete this file to set them again.\n");
+    }
 }

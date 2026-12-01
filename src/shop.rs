@@ -208,7 +208,7 @@ fn pass_for(agent: &Agent, account: &Account, fresh: bool) -> Result<String, Str
 }
 
 /// Runs a shop request with our pass; if the pass ran out, logs in again once.
-fn with_pass(agent: &Agent, account: &Account, call: impl Fn(&str) -> Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
+pub(crate) fn with_pass(agent: &Agent, account: &Account, call: impl Fn(&str) -> Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
     let pass = pass_for(agent, account, false)?;
     match call(pass.as_str()) {
         Err(ureq::Error::Status(401, _)) => {

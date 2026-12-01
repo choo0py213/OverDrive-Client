@@ -152,3 +152,71 @@ pub fn download_rgba(agent: &Agent, url: &str) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
     Some((img.width(), img.height(), img.into_raw()))
 }
+
+// ===== your saved skins (the grid on the Skins page) =====
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Saved {
+    /// file name in the skins folder (its SHA-256, so the same skin is only kept once)
+    pub file: String,
+    pub slim: bool,
+}
+
+pub fn library_dir() -> std::path::PathBuf {
+    crate::game::data_dir().join("skins")
+}
+
+pub fn library() -> Vec<Saved> {
+    std::fs::read_to_string(library_dir().join("skins.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Saved>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| library_dir().join(&s.file).exists())
+        .collect()
+}
+
+fn save_library(list: &[Saved]) {
+    let _ = std::fs::create_dir_all(library_dir());
+    if let Ok(t) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(library_dir().join("skins.json"), t);
+    }
+}
+
+/// Keeps a copy of a skin. Returns its file name.
+pub fn add_to_library(png: &[u8], slim: bool) -> String {
+    let file: String = crate::rsa_sign::sha256(png).iter().take(12).map(|b| format!("{b:02x}")).collect::<String>() + ".png";
+    let _ = std::fs::create_dir_all(library_dir());
+    let path = library_dir().join(&file);
+    if !path.exists() {
+        let _ = std::fs::write(&path, png);
+    }
+    let mut list = library();
+    match list.iter_mut().find(|s| s.file == file) {
+        Some(s) => s.slim = slim,
+        None => list.insert(0, Saved { file: file.clone(), slim }),
+    }
+    save_library(&list);
+    file
+}
+
+pub fn remove_from_library(file: &str) {
+    let list: Vec<Saved> = library().into_iter().filter(|s| s.file != file).collect();
+    let _ = std::fs::remove_file(library_dir().join(file));
+    save_library(&list);
+}
+
+/// Downloads a picture as raw bytes (for keeping your current skin).
+pub fn download_bytes(agent: &Agent, url: &str) -> Option<Vec<u8>> {
+    let resp = agent.get(url).call().ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader().take(2_000_000).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Reads a saved skin file as raw RGBA pixels.
+pub fn library_rgba(file: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(library_dir().join(file)).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    Some((img.width(), img.height(), img.into_raw()))
+}

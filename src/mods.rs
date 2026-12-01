@@ -403,14 +403,19 @@ pub fn remove(instance: &Path, item: &InstalledMod) -> Vec<InstalledMod> {
 // ===== performance pack =====
 
 /// Mods added automatically for better FPS and less lag (Modrinth names).
-pub const PERF_PACK: [&str; 7] = [
-    "sodium",          // much faster rendering
-    "lithium",         // faster game logic
-    "ferrite-core",    // less memory
-    "entityculling",   // skips drawing hidden mobs/chests
-    "immediatelyfast", // faster HUD, text and particles
-    "modernfix",       // faster loading, less memory
-    "dynamic-fps",     // lowers FPS when the game is in the background
+pub const PERF_PACK: [&str; 12] = [
+    "sodium",           // much faster rendering
+    "lithium",          // faster game logic
+    "ferrite-core",     // less memory
+    "entityculling",    // skips drawing hidden mobs/chests
+    "immediatelyfast",  // faster HUD, text and particles
+    "modernfix",        // faster loading, less memory
+    "dynamic-fps",      // lowers FPS when the game is in the background
+    "sodium-extra",     // more FPS options for Sodium
+    "moreculling",      // skips drawing hidden block faces
+    "badoptimizations", // lots of small speed-ups
+    "c2me-fabric",      // faster chunk loading on all CPU cores
+    "krypton",          // faster networking
 ];
 
 /// What the OverDrive in-game mod needs: Fabric API, plus AppleSkin for saturation on the

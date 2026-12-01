@@ -10,6 +10,7 @@ mod mods;
 mod rsa_sign;
 mod shop;
 mod skins;
+mod social;
 
 use instances::Instance;
 use macroquad::audio::{load_sound_from_bytes, play_sound, PlaySoundParams, Sound};
@@ -17,6 +18,7 @@ use macroquad::models::{draw_mesh, Mesh, Vertex};
 use macroquad::prelude::*;
 use mods::Kind;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -63,14 +65,21 @@ struct ChangelogEntry {
 const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
         version: "v0.7.0",
-        date: "Oct 14, 2026",
+        date: "Oct 21, 2026",
         title: "Beta 7.0: skins, capes and 28 new in-game things",
         items: &[
             "New Skins page: upload a skin, switch classic / slim arms or reset it",
             "Wear or hide any Minecraft cape you own",
             "28 new things in the in-game OverDrive menu (Right Shift)",
             "Zoom (hold C), Toggle Sprint, Fullbright and a custom crosshair",
-            "Menu tabs (HUD, Player, World, Features) with pages",
+            "New in-game menu look: icons, search, categories and switches",
+            "Skin editor button on the Skins page",
+            "New look: Home with Party Up and your friends list",
+            "Friends: add by Minecraft name, see who's online or playing",
+            "Party Up: invite friends and see everyone's skin together",
+            "Instance page with Play, settings and everything installed",
+            "Skins page keeps all your skins: click one to wear it",
+            "Max FPS mode: 12 speed mods, fast settings and tuned Java",
         ],
     },
     ChangelogEntry {
@@ -193,7 +202,15 @@ struct State {
     picked_image: Option<PathBuf>,
     pending_datapack: Option<PendingPack>,
 
+    // friends + Party Up
+    social: Option<social::Social>,
+    social_status: String,
+    social_error: bool,
+    social_busy: bool,
+
     // skins
+    skin_library: Vec<skins::Saved>,
+    skin_current: Option<String>,
     skin_profile: Option<skins::Profile>,
     skin_status: String,
     skin_error: bool,
@@ -542,6 +559,9 @@ fn start_play(shared: Shared, account: auth::Account, inst: Instance, perf_mods:
             mods::install_overdrive_mod(&agent, &inst.version, &dir, hud_mods);
         }
 
+        if perf_mods {
+            game::apply_fps_settings(&dir);
+        }
         match game::launch(&agent, &account, &inst.version, inst.fabric, ram_mb, &dir, &report) {
             Ok(mut child) => {
                 let label = format!("{} (Minecraft {})", inst.name, inst.version);
@@ -736,9 +756,14 @@ fn start_skin_load(shared: Shared, account: Option<auth::Account>, done: String)
         match skins::profile(&agent, &account) {
             Ok(p) => {
                 let mut pics = Vec::new();
+                let mut current = None;
                 if let Some(url) = &p.skin_url {
-                    if let Some((w, h, raw)) = skins::download_rgba(&agent, url) {
-                        pics.push((format!("skin:{url}"), w, h, raw));
+                    if let Some(bytes) = skins::download_bytes(&agent, url) {
+                        current = Some(skins::add_to_library(&bytes, p.slim));
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let img = img.to_rgba8();
+                            pics.push((format!("skin:{url}"), img.width(), img.height(), img.into_raw()));
+                        }
                     }
                 }
                 for c in &p.capes {
@@ -748,11 +773,13 @@ fn start_skin_load(shared: Shared, account: Option<auth::Account>, done: String)
                 }
                 update(&shared, |s| {
                     s.skin_profile = Some(p);
+                    s.skin_current = current.clone();
                     s.icon_queue.extend(pics);
                     s.skin_busy = false;
                     s.skin_status = done.clone();
                     s.skin_error = false;
                 });
+                load_skin_library(&shared);
             }
             Err(e) => update(&shared, |s| {
                 s.skin_busy = false;
@@ -760,6 +787,115 @@ fn start_skin_load(shared: Shared, account: Option<auth::Account>, done: String)
                 s.skin_error = true;
             }),
         }
+    });
+}
+
+/// Your saved skins + their pictures.
+fn load_skin_library(shared: &Shared) {
+    let list = skins::library();
+    let mut want = Vec::new();
+    update(shared, |s| {
+        for e in &list {
+            let k = format!("skinlib:{}", e.file);
+            if s.icon_requested.insert(k) {
+                want.push(e.file.clone());
+            }
+        }
+    });
+    let mut pics = Vec::new();
+    for f in want {
+        if let Some((w, h, raw)) = skins::library_rgba(&f) {
+            pics.push((format!("skinlib:{f}"), w, h, raw));
+        }
+    }
+    update(shared, |s| {
+        s.skin_library = list.clone();
+        s.icon_queue.extend(pics);
+    });
+}
+
+// ===== friends + Party Up jobs =====
+
+/// Loads skin pictures for these players (Party Up figures and friend faces).
+fn request_skins(shared: &Shared, uuids: Vec<String>) {
+    let mut todo = Vec::new();
+    update(shared, |s| {
+        for u in uuids {
+            if u.is_empty() {
+                continue;
+            }
+            let key = format!("skin:https://mc-heads.net/skin/{u}");
+            if s.icon_requested.insert(key.clone()) {
+                todo.push(key);
+            }
+        }
+    });
+    if todo.is_empty() {
+        return;
+    }
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let agent = auth::agent();
+        for key in todo {
+            if let Some((w, h, raw)) = skins::download_rgba(&agent, &key["skin:".len()..]) {
+                update(&shared, |s| s.icon_queue.push((key.clone(), w, h, raw)));
+            }
+        }
+    });
+}
+
+/// Talks to the friends server. `action` = None just refreshes.
+fn start_social(shared: Shared, account: Option<auth::Account>, action: Option<(String, serde_json::Value)>, done: String) {
+    let Some(account) = account else { return };
+    if action.is_none() && shared.lock().map(|s| s.social_busy).unwrap_or(false) {
+        return;
+    }
+    update(&shared, |s| s.social_busy = true);
+    std::thread::spawn(move || {
+        let agent = auth::agent();
+        let result = match &action {
+            Some((path, body)) => social::post(&agent, &account, path, body.clone()),
+            None => social::load(&agent, &account),
+        };
+        apply_social(&shared, result, done, action.is_some());
+    });
+}
+
+fn apply_social(shared: &Shared, result: Result<social::Social, String>, done: String, was_action: bool) {
+    match result {
+        Ok(soc) => {
+            let mut uuids: Vec<String> = soc.friends.iter().chain(soc.incoming.iter()).chain(soc.outgoing.iter()).map(|p| p.uuid.clone()).collect();
+            if let Some(p) = &soc.party {
+                uuids.extend(p.members.iter().map(|m| m.uuid.clone()));
+            }
+            uuids.extend(soc.invites.iter().map(|i| i.from.uuid.clone()));
+            request_skins(shared, uuids);
+            update(shared, |s| {
+                s.social = Some(soc);
+                s.social_busy = false;
+                if was_action {
+                    s.social_status = done.clone();
+                    s.social_error = false;
+                }
+            });
+        }
+        Err(e) => update(shared, |s| {
+            s.social_busy = false;
+            if was_action || s.social.is_none() {
+                s.social_status = e;
+                s.social_error = true;
+            }
+        }),
+    }
+}
+
+/// Tells friends you're online / playing.
+fn start_presence(shared: Shared, account: Option<auth::Account>, status: &'static str, detail: String) {
+    let Some(account) = account else { return };
+    std::thread::spawn(move || {
+        let agent = auth::agent();
+        let result = social::presence(&agent, &account, status, &detail);
+        apply_social(&shared, result, String::new(), false);
     });
 }
 
@@ -1041,31 +1177,36 @@ fn draw_background() {
     glow(w * 0.18, h * 1.00, 520.0, Color::new(0.94, 0.42, 0.80, 1.0), 0.20);
 }
 
-fn icon_home(cx: f32, cy: f32, c: Color) {
-    draw_triangle(vec2(cx - 13.0, cy - 1.0), vec2(cx + 13.0, cy - 1.0), vec2(cx, cy - 13.0), c);
-    draw_rectangle(cx - 9.0, cy - 1.0, 18.0, 12.0, c);
-    draw_rectangle(cx - 3.0, cy + 4.0, 6.0, 7.0, BG);
-}
-
 fn icon_instances(cx: f32, cy: f32, c: Color) {
     rrect(cx - 12.0, cy - 12.0, 24.0, 6.0, 2.0, c);
     rrect(cx - 12.0, cy - 3.0, 24.0, 6.0, 2.0, c);
     rrect(cx - 12.0, cy + 6.0, 24.0, 6.0, 2.0, c);
 }
 
-fn icon_mods(cx: f32, cy: f32, c: Color) {
-    for (dx, dy) in [(-11.0, -11.0), (1.0, -11.0), (-11.0, 1.0), (1.0, 1.0)] {
-        rrect(cx + dx, cy + dy, 10.0, 10.0, 3.0, c);
-    }
+fn icon_play(cx: f32, cy: f32, c: Color) {
+    draw_triangle(vec2(cx - 8.0, cy - 12.0), vec2(cx - 8.0, cy + 12.0), vec2(cx + 12.0, cy), c);
 }
 
-fn icon_skin(cx: f32, cy: f32, c: Color) {
-    rrect(cx - 5.0, cy - 14.0, 10.0, 10.0, 2.0, c);
-    rrect(cx - 6.0, cy - 3.0, 12.0, 11.0, 2.0, c);
-    rrect(cx - 11.0, cy - 3.0, 4.0, 10.0, 2.0, c);
-    rrect(cx + 7.0, cy - 3.0, 4.0, 10.0, 2.0, c);
-    rrect(cx - 6.0, cy + 9.0, 5.0, 6.0, 1.5, c);
-    rrect(cx + 1.0, cy + 9.0, 5.0, 6.0, 1.5, c);
+fn icon_search(cx: f32, cy: f32, c: Color) {
+    draw_circle_lines(cx - 3.0, cy - 3.0, 8.5, 3.0, c);
+    draw_line(cx + 3.5, cy + 3.5, cx + 11.0, cy + 11.0, 4.0, c);
+}
+
+fn icon_shirt(cx: f32, cy: f32, c: Color) {
+    draw_rectangle(cx - 7.0, cy - 9.0, 14.0, 21.0, c);
+    draw_rectangle(cx - 11.0, cy - 12.0, 22.0, 5.0, c);
+    draw_triangle(vec2(cx - 11.0, cy - 12.0), vec2(cx - 17.0, cy - 2.0), vec2(cx - 7.0, cy + 1.0), c);
+    draw_triangle(vec2(cx + 11.0, cy - 12.0), vec2(cx + 17.0, cy - 2.0), vec2(cx + 7.0, cy + 1.0), c);
+}
+
+/// "Playing Minecraft 1.21.11" / "Online" / "Offline", with its colour.
+fn status_label(p: &social::Person) -> (String, Color) {
+    match p.status.as_str() {
+        "playing" if p.detail.is_empty() => ("Playing".into(), PINK),
+        "playing" => (format!("Playing {}", p.detail), PINK),
+        "online" => ("Online".into(), Color::new(0.35, 0.95, 0.55, 1.0)),
+        _ => ("Offline".into(), MUTED),
+    }
 }
 
 fn icon_shop(cx: f32, cy: f32, c: Color) {
@@ -1121,6 +1262,7 @@ enum Focus {
     None,
     Search,
     Name,
+    AddFriend,
 }
 
 /// The "New instance" / "Edit instance" window.
@@ -1153,13 +1295,21 @@ struct App {
     focus: Focus,
     results_scroll: usize,
     installed_scroll: usize,
-    instances_scroll: usize,
     world_scroll: usize,
     home_scroll: f32,
     home_target: f32,
     shop_scroll: f32,
     account_menu: bool,
     edit: Option<EditState>,
+    friend_name: String,
+    friends_scroll: usize,
+    remove_armed: Option<String>,
+    inst_menu: bool,
+    skins_scroll: usize,
+    tooltip: Option<(String, f32, f32)>,
+    last_social: f64,
+    last_presence: f64,
+    was_running: bool,
 
     click: Option<Sound>,
     clicked_ui: Cell<bool>,
@@ -1440,6 +1590,13 @@ impl App {
         if page == Page::Skins && st.skin_profile.is_none() && !st.skin_busy {
             start_skin_load(self.shared.clone(), st.account.clone(), String::new());
         }
+        self.inst_menu = false;
+        if page == Page::Instances {
+            if let Some(inst) = st.instance() {
+                let installed = mods::load_installed(&instances::dir(&inst.id));
+                update(&self.shared, |s| s.installed = installed);
+            }
+        }
         if page == Page::Mods {
             self.focus = Focus::Search;
             self.search_query = self.search_text.clone();
@@ -1458,6 +1615,13 @@ impl App {
             let mut st2 = st.clone();
             st2.selected = index;
             self.refresh_content(&st2);
+        }
+        if self.page == Page::Instances {
+            if let Some(inst) = st.instances.get(index) {
+                let installed = mods::load_installed(&instances::dir(&inst.id));
+                update(&self.shared, |s| s.installed = installed);
+            }
+            self.installed_scroll = 0;
         }
     }
 
@@ -1583,8 +1747,9 @@ impl App {
     fn draw_account_menu(&mut self, st: &State, menu: Rect) {
         let account_box = Rect::new(screen_width() - 266.0, 10.0, 250.0, 44.0);
         card(menu.x, menu.y, menu.w, menu.h, 12.0, Color::new(0.17, 0.12, 0.27, 0.97));
-        if self.button("Settings", Rect::new(menu.x + 8.0, menu.y + 8.0, menu.w - 16.0, 40.0), Btn::Flat, true) {
-            self.open_page(Page::Settings, st);
+        if self.button("Shop", Rect::new(menu.x + 8.0, menu.y + 8.0, menu.w - 16.0, 40.0), Btn::Flat, true) {
+            self.account_menu = false;
+            self.open_page(Page::Shop, st);
         }
         let idle = !st.busy && !st.running;
         if self.button("Log out", Rect::new(menu.x + 8.0, menu.y + 56.0, menu.w - 16.0, 40.0), Btn::Flat, idle) {
@@ -1599,58 +1764,155 @@ impl App {
 
     fn draw_sidebar(&mut self, st: &State) {
         draw_rectangle(0.0, TOP, SIDE, screen_height() - TOP, SIDEBAR);
-        let items = [
-            (Page::Home, "Home"),
-            (Page::Instances, "Instances"),
-            (Page::Mods, "Mods"),
-            (Page::Skins, "Skins"),
-            (Page::Shop, "Shop"),
-            (Page::Settings, "Settings"),
-        ];
+        let items = [(Page::Home, "Home"), (Page::Instances, "Instance"), (Page::Mods, "Mods & packs"), (Page::Skins, "Skins")];
         for (i, (page, label)) in items.iter().enumerate() {
-            let r = Rect::new(8.0, TOP + 14.0 + i as f32 * 74.0, SIDE - 16.0, 64.0);
-            let active = self.page == *page;
-            let hover = self.hovered(r);
-            if active {
-                rrect(r.x, r.y, r.w, r.h, 10.0, PANEL2);
-                rrect(0.0, r.y + 16.0, 4.0, r.h - 32.0, 2.0, PINK);
-            } else if hover {
-                rrect(r.x, r.y, r.w, r.h, 10.0, PANEL);
+            let r = Rect::new(10.0, TOP + 16.0 + i as f32 * 66.0, SIDE - 20.0, 56.0);
+            self.side_item(st, r, *page, label);
+        }
+        let r = Rect::new(10.0, screen_height() - 16.0 - 56.0, SIDE - 20.0, 56.0);
+        self.side_item(st, r, Page::Settings, "Settings");
+    }
+
+    fn side_item(&mut self, st: &State, r: Rect, page: Page, label: &str) {
+        let active = self.page == page;
+        let hover = self.hovered(r);
+        if active {
+            rrect(r.x, r.y, r.w, r.h, 12.0, PANEL2);
+            rrect(0.0, r.y + 14.0, 4.0, r.h - 28.0, 2.0, PINK);
+        } else if hover {
+            rrect(r.x, r.y, r.w, r.h, 12.0, PANEL);
+        }
+        let c = if active {
+            PINK
+        } else if hover {
+            TEXT
+        } else {
+            MUTED
+        };
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        match page {
+            Page::Home => icon_play(cx, cy, c),
+            Page::Instances => icon_instances(cx, cy, c),
+            Page::Mods => icon_search(cx, cy, c),
+            Page::Skins => icon_shirt(cx, cy, c),
+            Page::Shop => icon_shop(cx, cy, c),
+            Page::Settings => icon_gear(cx, cy, c),
+        }
+        if hover {
+            self.tooltip = Some((label.to_string(), r.x + r.w + 12.0, cy));
+        }
+        if self.hit(hover && !active) {
+            self.open_page(page, st);
+        }
+    }
+
+    /// A player's face, cut out of their skin.
+    fn draw_head(&self, uuid: &str, x: f32, y: f32, size: f32) {
+        let key = format!("skin:https://mc-heads.net/skin/{uuid}");
+        match self.icons.get(&key) {
+            Some(tex) => {
+                let k = tex.width() / 64.0;
+                for (sx, sy) in [(8.0, 8.0), (40.0, 8.0)] {
+                    draw_texture_ex(
+                        tex,
+                        x,
+                        y,
+                        WHITE,
+                        DrawTextureParams {
+                            dest_size: Some(vec2(size, size)),
+                            source: Some(Rect::new(sx * k, sy * k, 8.0 * k, 8.0 * k)),
+                            ..Default::default()
+                        },
+                    );
+                }
             }
-            let c = if active {
-                PINK
-            } else if hover {
-                TEXT
-            } else {
-                MUTED
-            };
-            let (cx, cy) = (r.x + r.w / 2.0, r.y + 25.0);
-            match page {
-                Page::Home => icon_home(cx, cy, c),
-                Page::Instances => icon_instances(cx, cy, c),
-                Page::Mods => icon_mods(cx, cy, c),
-                Page::Skins => icon_skin(cx, cy, c),
-                Page::Shop => icon_shop(cx, cy, c),
-                Page::Settings => icon_gear(cx, cy, c),
-            }
-            self.text_center(label, cx, r.y + 55.0, 12.0, c, active);
-            if self.hit(hover && !active) {
-                self.open_page(*page, st);
+            None => {
+                rrect(x, y, size, size, 4.0, PANEL3);
+                if !uuid.is_empty() {
+                    request_skins(&self.shared, vec![uuid.to_string()]);
+                }
             }
         }
     }
 
-    // ----- home (scroll down for launcher news and credits) -----
+    /// Play / Stop button (used on Home and the Instance page).
+    fn play_button(&mut self, st: &State, pr: Rect) {
+        let idle = !st.busy && !st.running;
+        let inst = st.instance().cloned();
+        let ready = inst.is_some() && !st.versions.is_empty();
+        if st.running {
+            let hover = self.hovered(pr);
+            let (a, b) = if hover { (mix(STOP_A, WHITE, 0.15), mix(STOP_B, WHITE, 0.15)) } else { (STOP_A, STOP_B) };
+            grad_rrect(pr.x, pr.y, pr.w, pr.h, 12.0, a, b);
+            let label = if st.stop_requested { "STOPPING..." } else { "STOP" };
+            self.text_center(label, pr.x + pr.w / 2.0, pr.y + pr.h / 2.0 + 8.0, 22.0, TEXT, true);
+            if self.hit(hover && !st.stop_requested) {
+                update(&self.shared, |s| s.stop_requested = true);
+            }
+            return;
+        }
+        if idle && ready && st.account.is_some() {
+            // soft breathing glow behind Play
+            let pulse = ((get_time() * 2.2).sin() as f32 + 1.0) * 0.5;
+            for i in 1..=4 {
+                let g = i as f32 * (3.0 + pulse * 2.0);
+                let a = 0.07 * (1.0 - i as f32 / 5.0) * (0.6 + pulse * 0.4);
+                rrect(pr.x - g, pr.y - g, pr.w + g * 2.0, pr.h + g * 2.0, 12.0 + g, Color::new(ACCENT.r, ACCENT.g, ACCENT.b, a));
+            }
+        }
+        let label = if st.busy {
+            "WORKING..."
+        } else if st.account.is_none() {
+            "LOGIN TO PLAY"
+        } else {
+            "PLAY"
+        };
+        if self.button(label, pr, Btn::Primary, idle && ready) {
+            match (st.account.clone(), inst) {
+                (Some(account), Some(inst)) => start_play(self.shared.clone(), account, inst, st.perf_mods, st.hud_mods, st.ram_mb),
+                _ => start_login(self.shared.clone()),
+            }
+        }
+    }
+
+    /// Status line + progress bar.
+    fn draw_status(&self, st: &State, x: f32, y: f32, w: f32) {
+        if let Some(e) = &st.error {
+            let e = self.fit(e, 14.0, w, false);
+            self.text(&e, x, y, 14.0, ERR, false);
+        } else if !st.status.is_empty() {
+            let s = self.fit(&st.status, 14.0, w, false);
+            self.text(&s, x, y, 14.0, MUTED, false);
+        }
+        if st.busy && st.error.is_none() {
+            let by = y + 10.0;
+            rrect(x, by, w, 6.0, 3.0, PANEL2);
+            match st.progress {
+                Some(p) => grad_rrect(x, by, (w * p.clamp(0.0, 1.0)).max(6.0), 6.0, 3.0, PINK, ACCENT),
+                None => {
+                    let seg = w * 0.25;
+                    let t = (get_time() as f32 * 0.6).fract();
+                    grad_rrect(x + (w - seg) * t, by, seg, 6.0, 3.0, PINK, ACCENT);
+                }
+            }
+        }
+    }
+
+    // ----- home: instance + Party Up on the left, friends on the right (scroll for news) -----
 
     fn draw_home(&mut self, st: &State, x: f32, top: f32, w: f32, h: f32) {
-        let hero_h = 424.0;
+        let fw = if w > 1100.0 { 310.0 } else { 260.0 };
+        let mw = w - fw - GAP;
+
+        let inst_h = 190.0;
+        let party_h = (h - inst_h - GAP).max(340.0);
         let news_h: f32 = CHANGELOG.iter().map(|e| news_card_height(e) + 14.0).sum();
         let credits_h = 168.0;
-        let total_h = hero_h + 66.0 + news_h + 52.0 + credits_h + 8.0;
+        let total_h = inst_h + GAP + party_h + 66.0 + news_h + 52.0 + credits_h + 8.0;
         let max_scroll = (total_h - h).max(0.0);
 
-        // smooth scrolling: mouse wheel, Page Up / Page Down / Home / End
-        if self.hovered(Rect::new(x, top, w + GAP, h)) && self.wheel != 0.0 {
+        // smooth scrolling: mouse wheel over the left side, Page Up / Page Down / Home / End
+        if self.hovered(Rect::new(x, top, mw, h)) && self.wheel != 0.0 {
             let notches = if self.wheel.abs() > 20.0 { self.wheel / 120.0 } else { self.wheel };
             let notches = if notches.abs() < 1.0 { notches.signum() } else { notches };
             self.home_target -= notches * 140.0;
@@ -1677,200 +1939,24 @@ impl App {
         }
         let y = top - self.home_scroll;
 
-        // hero panel with a soft purple glow on the left
-        rrect(x + 2.0, y + 6.0, w - 4.0, hero_h, 14.0, SHADOW);
-        grad_rrect(x, y, w, hero_h, 14.0, HERO_GLOW, PANEL);
-        let idle = !st.busy && !st.running;
-        let inst = st.instance().cloned();
-        let ready = inst.is_some() && !st.versions.is_empty();
+        self.draw_instance_card(st, x, y, mw, inst_h);
+        self.draw_party(st, x, y + inst_h + GAP, mw, party_h);
 
-        // Play / Stop (top right)
-        let pr = Rect::new(x + w - 232.0, y + 22.0, 210.0, 60.0);
-        if st.running {
-            let hover = self.hovered(pr);
-            let (a, b) = if hover { (mix(STOP_A, WHITE, 0.15), mix(STOP_B, WHITE, 0.15)) } else { (STOP_A, STOP_B) };
-            grad_rrect(pr.x, pr.y, pr.w, pr.h, 12.0, a, b);
-            let label = if st.stop_requested { "STOPPING..." } else { "STOP" };
-            self.text_center(label, pr.x + pr.w / 2.0, pr.y + 38.0, 22.0, TEXT, true);
-            if self.hit(hover && !st.stop_requested) {
-                update(&self.shared, |s| s.stop_requested = true);
-            }
-        } else {
-            if idle && ready && st.account.is_some() {
-                // soft breathing glow behind Play
-                let pulse = ((get_time() * 2.2).sin() as f32 + 1.0) * 0.5;
-                for i in 1..=4 {
-                    let g = i as f32 * (3.0 + pulse * 2.0);
-                    let a = 0.07 * (1.0 - i as f32 / 5.0) * (0.6 + pulse * 0.4);
-                    rrect(pr.x - g, pr.y - g, pr.w + g * 2.0, pr.h + g * 2.0, 12.0 + g, Color::new(ACCENT.r, ACCENT.g, ACCENT.b, a));
-                }
-            }
-            let label = if st.busy {
-                "WORKING..."
-            } else if st.account.is_none() {
-                "LOGIN TO PLAY"
-            } else {
-                "PLAY"
-            };
-            if self.button(label, pr, Btn::Primary, idle && ready) {
-                match (st.account.clone(), inst.clone()) {
-                    (Some(account), Some(inst)) => start_play(self.shared.clone(), account, inst, st.perf_mods, st.hud_mods, st.ram_mb),
-                    _ => start_login(self.shared.clone()),
-                }
-            }
-        }
-
-        // last played (left of the Play button)
-        self.text_right("LAST PLAYED", pr.x - 22.0, y + 46.0, 12.0, MUTED, true);
-        let last = st.last_played.clone().unwrap_or_else(|| "Nothing yet".to_string());
-        let last = self.fit(&last, 19.0, pr.x - x - 300.0, true);
-        self.text_right(&last, pr.x - 22.0, y + 72.0, 19.0, TEXT, true);
-
-        // instance picture
-        let pic = 220.0;
-        self.draw_instance_image(inst.as_ref(), x + 30.0, y + 110.0, pic);
-
-        // instance controls
-        let cx = x + 30.0 + pic + 36.0;
-        let cw = (pr.x - 28.0 - cx).min(420.0).max(200.0);
-        let mut cy = y + 118.0;
-
-        self.text("INSTANCE", cx, cy, 12.0, MUTED, true);
-        cy += 10.0;
-        rrect(cx, cy, cw, 50.0, 10.0, PANEL2);
-        let n = st.instances.len();
-        let left = Rect::new(cx + 5.0, cy + 6.0, 38.0, 38.0);
-        let right = Rect::new(cx + cw - 43.0, cy + 6.0, 38.0, 38.0);
-        if self.button("<", left, Btn::Flat, idle && n > 1) {
-            self.select_instance((st.selected + n - 1) % n, st);
-        }
-        if self.button(">", right, Btn::Flat, idle && n > 1) {
-            self.select_instance((st.selected + 1) % n, st);
-        }
-        let name = inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| "Loading...".into());
-        let name = self.fit(&name, 19.0, cw - 110.0, true);
-        self.text_center(&name, cx + cw / 2.0, cy + 32.0, 19.0, TEXT, true);
-        cy += 50.0;
-        if let Some(i) = &inst {
-            let latest = st.versions.first() == Some(&i.version);
-            let info = format!(
-                "Minecraft {}{}   |   {}",
-                i.version,
-                if latest { " (latest)" } else { "" },
-                if i.fabric { "Fabric" } else { "Vanilla" }
-            );
-            self.text(&info, cx + 4.0, cy + 22.0, 14.0, PINK, false);
-        }
-        cy += 40.0;
-
-        let half = (cw - 10.0) / 2.0;
-        if self.button("Edit instance", Rect::new(cx, cy, half, 40.0), Btn::Secondary, idle && inst.is_some()) {
-            self.open_edit(st, false);
-        }
-        if self.button("New instance", Rect::new(cx + half + 10.0, cy, half, 40.0), Btn::Secondary, idle && !st.versions.is_empty()) {
-            self.open_edit(st, true);
-        }
-        cy += 40.0 + 30.0;
-
-        let fabric = inst.as_ref().map(|i| i.fabric).unwrap_or(false);
-        self.text("PERFORMANCE", cx, cy, 12.0, MUTED, true);
-        cy += 10.0;
-        if self.switch(Rect::new(cx, cy + 2.0, 46.0, 26.0), st.perf_mods && fabric, idle && fabric) {
-            update(&self.shared, |s| {
-                s.perf_mods = !s.perf_mods;
-                save_settings(s);
-            });
-        }
-        let (perf_text, perf_color) = if fabric {
-            ("Auto-add Sodium, Lithium & more FPS mods", TEXT)
-        } else {
-            ("Performance mods need Fabric", MUTED)
-        };
-        let perf_text = self.fit(perf_text, 14.0, cw - 60.0, false);
-        self.text(&perf_text, cx + 58.0, cy + 20.0, 14.0, perf_color, false);
-        cy += 38.0;
-        if self.switch(Rect::new(cx, cy + 2.0, 46.0, 26.0), st.hud_mods && fabric, idle && fabric) {
-            update(&self.shared, |s| {
-                s.hud_mods = !s.hud_mods;
-                save_settings(s);
-            });
-        }
-        let (hud_text, hud_color) = if fabric {
-            ("OverDrive menu in-game (Right Shift) + HUD", TEXT)
-        } else {
-            ("The in-game HUD needs Fabric", MUTED)
-        };
-        let hud_text = self.fit(hud_text, 14.0, cw - 60.0, false);
-        self.text(&hud_text, cx + 58.0, cy + 20.0, 14.0, hud_color, false);
-
-        // quick info cards (right column, under Play)
-        let on_off = |b: bool| if b && fabric { "On" } else { "Off" };
-        let tiles = [
-            ("MEMORY", format!("{} GB", st.ram_mb / 1024), "for Minecraft"),
-            ("FPS BOOST", on_off(st.perf_mods).to_string(), "Sodium, Lithium & more"),
-            ("OVERDRIVE MENU", on_off(st.hud_mods).to_string(), "Right Shift in-game"),
-        ];
-        let mut ty = y + 118.0;
-        for (label, value, hint) in tiles.iter() {
-            let tr = Rect::new(pr.x, ty, pr.w, 72.0);
-            rrect(tr.x, tr.y, tr.w, tr.h, 12.0, PANEL2);
-            let lit = value != "Off";
-            rrect(tr.x, tr.y + 14.0, 4.0, tr.h - 28.0, 2.0, if lit { PINK } else { PANEL3 });
-            self.text(label, tr.x + 18.0, tr.y + 24.0, 11.0, MUTED, true);
-            self.text(value, tr.x + 18.0, tr.y + 50.0, 20.0, if lit { TEXT } else { MUTED }, true);
-            let vw = self.tw(value, 20.0, true);
-            let hint = self.fit(hint, 12.0, tr.w - vw - 34.0, false);
-            self.text(&hint, tr.x + 26.0 + vw, tr.y + 49.0, 12.0, MUTED, false);
-            ty += 82.0;
-        }
-
-        // status + progress (bottom of the panel)
-        let bottom = y + hero_h;
-        if let Some(e) = &st.error {
-            let lines = self.wrap(e, 14.0, w - 48.0, false);
-            let n = lines.len().min(2);
-            for (i, line) in lines.iter().take(2).enumerate() {
-                let line = if i == 1 && lines.len() > 2 {
-                    self.fit(&format!("{line} ..."), 14.0, w - 48.0, false)
-                } else {
-                    line.clone()
-                };
-                self.text(&line, x + 24.0, bottom - 22.0 - (n - 1 - i) as f32 * 18.0, 14.0, ERR, false);
-            }
-        } else if !st.status.is_empty() {
-            let status = self.fit(&st.status, 14.0, w - 48.0, false);
-            self.text(&status, x + 24.0, bottom - 30.0, 14.0, MUTED, false);
-        }
-        if st.busy && st.error.is_none() {
-            let bx = x + 24.0;
-            let bw = w - 48.0;
-            let by = bottom - 18.0;
-            rrect(bx, by, bw, 6.0, 3.0, PANEL2);
-            match st.progress {
-                Some(p) => grad_rrect(bx, by, (bw * p.clamp(0.0, 1.0)).max(6.0), 6.0, 3.0, PINK, ACCENT),
-                None => {
-                    let seg = bw * 0.25;
-                    let t = (get_time() as f32 * 0.6).fract();
-                    grad_rrect(bx + (bw - seg) * t, by, seg, 6.0, 3.0, PINK, ACCENT);
-                }
-            }
-        }
-
-        // scroll hint
+        let after = y + inst_h + GAP + party_h;
         if max_scroll > 0.0 && self.home_scroll < 4.0 {
             let pulse = ((get_time() * 3.0).sin() as f32 * 3.0).round();
-            self.text_center("Scroll for news & credits", x + w / 2.0, y + hero_h + 30.0 + pulse, 13.0, MUTED, false);
+            self.text_center("Scroll for news & credits", x + mw / 2.0, after + 30.0 + pulse, 13.0, MUTED, false);
         }
 
         // ----- launcher news -----
-        let mut sy = y + hero_h + 52.0;
+        let mut sy = after + 52.0;
         self.text("Launcher news", x + 4.0, sy + 6.0, 22.0, TEXT, true);
         let nw = self.tw("Launcher news", 22.0, true);
         self.text("What's new in OverDrive Client", x + 14.0 + nw, sy + 5.0, 13.0, MUTED, false);
         sy += 22.0;
         for (i, entry) in CHANGELOG.iter().enumerate() {
             let ch = news_card_height(entry);
-            card(x, sy, w, ch, 14.0, PANEL);
+            card(x, sy, mw, ch, 14.0, PANEL);
             let bw = self.tw(entry.version, 13.0, true) + 22.0;
             if i == 0 {
                 grad_rrect(x + 22.0, sy + 20.0, bw, 24.0, 12.0, PINK, ACCENT);
@@ -1881,12 +1967,12 @@ impl App {
             if i == 0 {
                 self.text("LATEST", x + 32.0 + bw, sy + 37.0, 11.0, PINK, true);
             }
-            self.text_right(entry.date, x + w - 22.0, sy + 37.0, 13.0, MUTED, false);
+            self.text_right(entry.date, x + mw - 22.0, sy + 37.0, 13.0, MUTED, false);
             self.text(entry.title, x + 22.0, sy + 72.0, 19.0, TEXT, true);
             for (j, item) in entry.items.iter().enumerate() {
                 let iy = sy + 98.0 + j as f32 * 24.0;
                 draw_circle(x + 30.0, iy - 5.0, 3.0, PINK);
-                let item = self.fit(item, 14.0, w - 70.0, false);
+                let item = self.fit(item, 14.0, mw - 70.0, false);
                 self.text(&item, x + 42.0, iy, 14.0, TEXT, false);
             }
             sy += ch + 14.0;
@@ -1896,7 +1982,7 @@ impl App {
         sy += 24.0;
         self.text("Credits", x + 4.0, sy + 6.0, 22.0, TEXT, true);
         sy += 22.0;
-        card(x, sy, w, credits_h - 28.0, 14.0, PANEL);
+        card(x, sy, mw, credits_h - 28.0, 14.0, PANEL);
         let rows = [
             ("Made by", "Choo0py and Pomlo_"),
             ("Launcher", concat!("OverDrive Client v", env!("CARGO_PKG_VERSION"), ", written in Rust")),
@@ -1906,80 +1992,545 @@ impl App {
         for (i, (k, v)) in rows.iter().enumerate() {
             let ry = sy + 34.0 + i as f32 * 26.0;
             self.text(k, x + 22.0, ry, 14.0, MUTED, true);
-            let v = self.fit(v, 14.0, w - 150.0, false);
+            let v = self.fit(v, 14.0, mw - 150.0, false);
             self.text(&v, x + 120.0, ry, 14.0, TEXT, false);
         }
 
-        // scrollbar on the right edge
+        // scrollbar between the two columns
         if max_scroll > 0.0 {
-            let bx = x + w + 6.0;
+            let bx = x + mw + GAP / 2.0 - 2.0;
             rrect(bx, top, 4.0, h, 2.0, PANEL);
             let thumb_h = (h * h / total_h).max(30.0);
             let thumb_y = top + (h - thumb_h) * (self.home_scroll / max_scroll);
             rrect(bx, thumb_y, 4.0, thumb_h, 2.0, ACCENT);
         }
+
+        // friends column stays put (drawn last so it covers anything scrolled under it)
+        self.draw_friends(st, x + mw + GAP, top, fw, h);
     }
 
-    // ----- instances -----
-
-    fn draw_instances(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
-        card(x, y, w, h, 14.0, PANEL);
-        self.text("Instances", x + 22.0, y + 40.0, 26.0, TEXT, true);
-        let tw = self.tw("Instances", 26.0, true);
-        self.text("Each one has its own version, mods and worlds", x + 36.0 + tw, y + 39.0, 14.0, MUTED, false);
+    fn draw_instance_card(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
+        rrect(x + 2.0, y + 6.0, w - 4.0, h, 14.0, SHADOW);
+        grad_rrect(x, y, w, h, 14.0, HERO_GLOW, PANEL);
         let idle = !st.busy && !st.running;
-        if self.button("+  New instance", Rect::new(x + w - 22.0 - 180.0, y + 16.0, 180.0, 42.0), Btn::Primary, idle && !st.versions.is_empty()) {
+        let inst = st.instance().cloned();
+        let pic = h - 48.0;
+        self.draw_instance_image(inst.as_ref(), x + 24.0, y + 24.0, pic);
+        let tx = x + 24.0 + pic + 24.0;
+
+        let pr = Rect::new(x + w - 24.0 - 210.0, y + 24.0, 210.0, 60.0);
+        self.play_button(st, pr);
+
+        let name = inst.as_ref().map(|i| i.name.clone()).unwrap_or_else(|| "Loading...".into());
+        let name = self.fit(&name, 28.0, pr.x - tx - 20.0, true);
+        self.text(&name, tx, y + 56.0, 28.0, TEXT, true);
+        let last = st.last_played.clone().unwrap_or_else(|| "Never".into());
+        let last = self.fit(&format!("Last played: {last}"), 15.0, pr.x - tx - 20.0, false);
+        self.text(&last, tx, y + 84.0, 15.0, MUTED, false);
+        if let Some(i) = &inst {
+            let info = format!("Minecraft {}   |   {}", i.version, if i.fabric { "Fabric" } else { "Vanilla" });
+            self.text(&info, tx, y + 108.0, 14.0, PINK, false);
+        }
+
+        let n = st.instances.len();
+        let by = y + h - 24.0 - 36.0;
+        if self.button("<", Rect::new(tx, by, 36.0, 36.0), Btn::Flat, idle && n > 1) {
+            self.select_instance((st.selected + n - 1) % n, st);
+        }
+        if self.button(">", Rect::new(tx + 42.0, by, 36.0, 36.0), Btn::Flat, idle && n > 1) {
+            self.select_instance((st.selected + 1) % n, st);
+        }
+        if self.button("Edit", Rect::new(tx + 88.0, by, 84.0, 36.0), Btn::Secondary, idle && inst.is_some()) {
+            self.open_edit(st, false);
+        }
+        if self.button("New", Rect::new(tx + 180.0, by, 84.0, 36.0), Btn::Secondary, idle && !st.versions.is_empty()) {
             self.open_edit(st, true);
         }
-
-        let (cw, chh, gap) = (200.0, 250.0, 16.0);
-        let gx = x + 22.0;
-        let gy = y + 80.0;
-        let cols = (((w - 44.0 + gap) / (cw + gap)).floor() as usize).max(1);
-        let rows_visible = (((h - 96.0 + gap) / (chh + gap)).floor() as usize).max(1);
-        let total_rows = st.instances.len().div_ceil(cols);
-        let max_scroll = total_rows.saturating_sub(rows_visible);
-        self.instances_scroll = self.scroll_list(Rect::new(x, y, w, h), self.instances_scroll, max_scroll);
-
-        for (i, inst) in st.instances.iter().enumerate() {
-            let row = i / cols;
-            if row < self.instances_scroll || row >= self.instances_scroll + rows_visible {
-                continue;
-            }
-            let col = i % cols;
-            let cx = gx + col as f32 * (cw + gap);
-            let cy = gy + (row - self.instances_scroll) as f32 * (chh + gap);
-            let r = Rect::new(cx, cy, cw, chh);
-            let selected = i == st.selected;
-            let hover = self.hovered(r);
-            card(cx, cy, cw, chh, 14.0, if hover { PANEL3 } else { PANEL2 });
-            if selected {
-                // pink outline for the selected one
-                rrect(cx, cy, cw, 4.0, 2.0, PINK);
-            }
-            self.draw_instance_image(Some(inst), cx + 30.0, cy + 20.0, 140.0);
-            let name = self.fit(&inst.name, 17.0, cw - 24.0, true);
-            self.text_center(&name, cx + cw / 2.0, cy + 186.0, 17.0, TEXT, true);
-            let info = format!("{}  |  {}", inst.version, if inst.fabric { "Fabric" } else { "Vanilla" });
-            self.text_center(&info, cx + cw / 2.0, cy + 206.0, 13.0, MUTED, false);
-
-            let edit_r = Rect::new(cx + 12.0, cy + chh - 36.0, (cw - 34.0) / 2.0, 28.0);
-            let sel_r = Rect::new(cx + 22.0 + (cw - 34.0) / 2.0, cy + chh - 36.0, (cw - 34.0) / 2.0, 28.0);
-            if self.button("Edit", edit_r, Btn::Flat, idle) {
-                self.select_instance(i, st);
-                let mut st2 = st.clone();
-                st2.selected = i;
-                self.open_edit(&st2, false);
-            } else if selected {
-                self.button("Selected", sel_r, Btn::Secondary, false);
-            } else if self.button("Select", sel_r, Btn::Primary, idle) {
-                self.select_instance(i, st);
-            }
+        let sx = tx + 284.0;
+        let sw = x + w - 24.0 - sx;
+        if sw > 120.0 {
+            self.draw_status(st, sx, by + 16.0, sw);
         }
-        self.scrollbar(x + w - 10.0, gy, h - 96.0, self.instances_scroll, rows_visible, total_rows);
     }
 
-    // ----- mods / texture packs / shaders / data packs -----
+    fn draw_party(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
+        card(x, y, w, h, 14.0, PANEL);
+        self.text("Party Up", x + 24.0, y + 42.0, 24.0, TEXT, true);
+        let Some(account) = st.account.clone() else {
+            self.text("Log in with Microsoft to party up with friends.", x + 24.0, y + 74.0, 15.0, MUTED, false);
+            return;
+        };
+        let soc = st.social.clone().unwrap_or_default();
+        let party = soc.party.clone();
+        let leader = party.as_ref().map(|p| p.leader == account.uuid).unwrap_or(true);
+        let sub = match &party {
+            Some(p) => format!("{} of 8 in your party{}", p.members.len(), if leader { "  -  you're the leader" } else { "" }),
+            None => "Invite friends from your list to party up".to_string(),
+        };
+        let tw = self.tw("Party Up", 24.0, true);
+        let sub = self.fit(&sub, 14.0, w - tw - 230.0, false);
+        self.text(&sub, x + 38.0 + tw, y + 41.0, 14.0, MUTED, false);
+        if party.is_some() && self.button("Leave party", Rect::new(x + w - 24.0 - 140.0, y + 16.0, 140.0, 38.0), Btn::Secondary, true) {
+            start_social(self.shared.clone(), Some(account.clone()), Some(("/party/leave".into(), json!({}))), "You left the party".into());
+        }
+
+        // party invite
+        let mut area_y = y + 62.0;
+        if let Some(inv) = soc.invites.first().cloned() {
+            let r = Rect::new(x + 24.0, area_y, w - 48.0, 52.0);
+            grad_rrect(r.x, r.y, r.w, r.h, 12.0, Color::new(0.55, 0.25, 0.65, 0.55), PANEL2);
+            self.draw_head(&inv.from.uuid, r.x + 10.0, r.y + 10.0, 32.0);
+            let msg = self.fit(&format!("{} invited you to their party", inv.from.name), 15.0, r.w - 260.0, true);
+            self.text(&msg, r.x + 54.0, r.y + 32.0, 15.0, TEXT, true);
+            if self.button("Join", Rect::new(r.x + r.w - 10.0 - 76.0 - 8.0 - 96.0, r.y + 9.0, 96.0, 34.0), Btn::Primary, true) {
+                let msg = format!("You joined {}'s party", inv.from.name);
+                start_social(self.shared.clone(), Some(account.clone()), Some(("/party/accept".into(), json!({ "party": inv.party }))), msg);
+            }
+            if self.button("No", Rect::new(r.x + r.w - 10.0 - 76.0, r.y + 9.0, 76.0, 34.0), Btn::Flat, true) {
+                start_social(self.shared.clone(), Some(account.clone()), Some(("/party/decline".into(), json!({ "party": inv.party }))), String::new());
+            }
+            area_y += 64.0;
+        }
+
+        // who's in it: you in the middle, friends around you, empty spots to fill
+        let me = social::Person { uuid: account.uuid.clone(), name: account.name.clone(), status: "online".into(), detail: String::new() };
+        let members: Vec<social::Person> = match &party {
+            Some(p) => p.members.clone(),
+            None => vec![me.clone()],
+        };
+        let others: Vec<social::Person> = members.iter().filter(|m| m.uuid != me.uuid).cloned().collect();
+        let slots = members.len().max(5).min(8);
+        let center = slots / 2;
+        let mut seats: Vec<Option<social::Person>> = vec![None; slots];
+        seats[center] = Some(me.clone());
+        let mut order = Vec::new();
+        for d in 1..slots {
+            if center + d < slots {
+                order.push(center + d);
+            }
+            if d <= center {
+                order.push(center - d);
+            }
+        }
+        for (seat, person) in order.iter().zip(others.into_iter()) {
+            seats[*seat] = Some(person);
+        }
+
+        let area_h = y + h - 20.0 - area_y;
+        let name_h = 46.0;
+        let slot_w = (w - 48.0) / slots as f32;
+        let u_big = ((area_h - name_h) / 32.0).min((slot_w - 10.0) / 16.0 * 1.25).clamp(2.5, 7.5);
+        let u_small = (u_big * 0.8).min((slot_w - 16.0) / 16.0).max(2.0);
+        let ground = area_y + area_h - name_h;
+        let my_skin = st.skin_profile.as_ref().and_then(|p| p.skin_url.clone()).map(|u| format!("skin:{u}"));
+
+        for (i, seat) in seats.iter().enumerate() {
+            let cx = x + 24.0 + slot_w * (i as f32 + 0.5);
+            match seat {
+                Some(p) => {
+                    let is_me = p.uuid == me.uuid;
+                    let u = if is_me { u_big } else { u_small };
+                    let (fw, fh) = (16.0 * u, 32.0 * u);
+                    let (fx, fy) = (cx - fw / 2.0, ground - fh);
+                    draw_ellipse(cx, ground + 4.0, fw * 0.45, 6.0, 0.0, Color::new(0.0, 0.0, 0.0, 0.35));
+                    if is_me {
+                        // soft glow behind you
+                        glow(cx, fy + fh * 0.5, fh * 0.55, Color::new(ACCENT.r, ACCENT.g, ACCENT.b, 1.0), 0.18);
+                    }
+                    let key = match (is_me, &my_skin) {
+                        (true, Some(k)) if self.icons.contains_key(k) => k.clone(),
+                        _ => format!("skin:https://mc-heads.net/skin/{}", p.uuid),
+                    };
+                    match self.icons.get(&key) {
+                        Some(tex) => App::draw_skin_figure(tex, is_me && st.skin_profile.as_ref().map(|s| s.slim).unwrap_or(false), fx, fy, u),
+                        None => {
+                            rrect(fx + 4.0 * u, fy, 8.0 * u, 8.0 * u, 4.0, PANEL3);
+                            rrect(fx, fy + 8.0 * u, fw, 24.0 * u, 6.0, PANEL2);
+                            request_skins(&self.shared, vec![p.uuid.clone()]);
+                        }
+                    }
+                    let name = self.fit(&p.name, 15.0, slot_w - 8.0, true);
+                    self.text_center(&name, cx, ground + 26.0, 15.0, TEXT, true);
+                    let (label, color) = if is_me {
+                        ("You".to_string(), PINK)
+                    } else if party.as_ref().map(|pt| pt.leader == p.uuid).unwrap_or(false) {
+                        ("Leader".to_string(), PINK)
+                    } else {
+                        status_label(p)
+                    };
+                    let label = self.fit(&label, 12.0, slot_w - 8.0, false);
+                    self.text_center(&label, cx, ground + 43.0, 12.0, color, false);
+                    // the leader can kick people
+                    let fr = Rect::new(fx, fy, fw, fh);
+                    if !is_me && leader && party.is_some() && self.hovered(fr) {
+                        let kr = Rect::new(cx - 32.0, fy - 34.0, 64.0, 28.0);
+                        if self.button("Kick", kr, Btn::Flat, true) {
+                            let msg = format!("{} left the party", p.name);
+                            start_social(self.shared.clone(), Some(account.clone()), Some(("/party/kick".into(), json!({ "uuid": p.uuid }))), msg);
+                        }
+                    }
+                }
+                None => {
+                    // empty spot
+                    let u = u_small;
+                    let (fw, fh) = (16.0 * u, 32.0 * u);
+                    let (fx, fy) = (cx - fw / 2.0, ground - fh);
+                    let c = Color::new(0.75, 0.6, 0.95, 0.18);
+                    rrect(fx + 4.0 * u, fy, 8.0 * u, 8.0 * u, 6.0, c);
+                    rrect(fx, fy + 8.0 * u, fw, 12.0 * u, 6.0, c);
+                    rrect(fx + 4.0 * u, fy + 20.0 * u, 8.0 * u, 12.0 * u, 6.0, c);
+                    self.text_center("+", cx, fy + fh * 0.55, 28.0, Color::new(0.9, 0.8, 1.0, 0.5), true);
+                    self.text_center("Invite a friend", cx, ground + 26.0, 13.0, MUTED, false);
+                }
+            }
+        }
+    }
+
+    fn draw_friends(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
+        card(x, y, w, h, 14.0, PANEL);
+        self.text("Friends", x + 18.0, y + 36.0, 20.0, TEXT, true);
+        let Some(account) = st.account.clone() else {
+            let lines = self.wrap("Log in with Microsoft to add friends and party up.", 14.0, w - 36.0, false);
+            for (i, l) in lines.iter().enumerate() {
+                self.text(l, x + 18.0, y + 70.0 + i as f32 * 20.0, 14.0, MUTED, false);
+            }
+            return;
+        };
+        let soc = st.social.clone();
+
+        // add friend (bottom)
+        let by = y + h - 16.0 - 40.0;
+        let ar = Rect::new(x + 14.0, by, w - 28.0 - 66.0, 40.0);
+        let typed = self.friend_name.clone();
+        self.text_box(ar, &typed, "Add friend (name)", Focus::AddFriend);
+        let enter = self.focus == Focus::AddFriend && !self.blocked && is_key_pressed(KeyCode::Enter);
+        let name = typed.trim().to_string();
+        if (self.button("Add", Rect::new(ar.x + ar.w + 6.0, by, 60.0, 40.0), Btn::Primary, !name.is_empty()) || enter) && !name.is_empty() {
+            let msg = format!("Friend request sent to {name}");
+            start_social(self.shared.clone(), Some(account.clone()), Some(("/friends/add".into(), json!({ "name": name }))), msg);
+            self.friend_name.clear();
+        }
+        if !st.social_status.is_empty() {
+            let s = self.fit(&st.social_status, 12.0, w - 28.0, false);
+            self.text(&s, x + 16.0, by - 10.0, 12.0, if st.social_error { ERR } else { PINK }, false);
+        }
+
+        let Some(soc) = soc else {
+            let msg = if st.social_busy { "Loading friends..." } else { "Couldn't load friends yet." };
+            self.text(msg, x + 18.0, y + 70.0, 14.0, MUTED, false);
+            return;
+        };
+        let online = soc.friends.iter().filter(|f| f.online()).count();
+        self.text(&format!("{online} of {} online", soc.friends.len()), x + 18.0, y + 56.0, 12.0, MUTED, false);
+
+        enum Row {
+            Label(String),
+            Incoming(social::Person),
+            Friend(social::Person),
+            Outgoing(social::Person),
+        }
+        let mut rows = Vec::new();
+        if !soc.incoming.is_empty() {
+            rows.push(Row::Label(format!("REQUESTS ({})", soc.incoming.len())));
+            rows.extend(soc.incoming.iter().cloned().map(Row::Incoming));
+        }
+        if !soc.friends.is_empty() {
+            rows.push(Row::Label(format!("FRIENDS ({})", soc.friends.len())));
+            rows.extend(soc.friends.iter().cloned().map(Row::Friend));
+        }
+        if !soc.outgoing.is_empty() {
+            rows.push(Row::Label("SENT".to_string()));
+            rows.extend(soc.outgoing.iter().cloned().map(Row::Outgoing));
+        }
+
+        let list_top = y + 70.0;
+        let list_bottom = by - 26.0;
+        let row_h = 50.0;
+        let visible = (((list_bottom - list_top) / row_h).floor() as usize).max(1);
+        let max_scroll = rows.len().saturating_sub(visible);
+        self.friends_scroll = self.scroll_list(Rect::new(x, list_top, w, list_bottom - list_top), self.friends_scroll, max_scroll);
+
+        // up / down arrows
+        if max_scroll > 0 {
+            let ur = Rect::new(x + w - 14.0 - 28.0 - 32.0, y + 16.0, 28.0, 28.0);
+            let dr = Rect::new(x + w - 14.0 - 28.0, y + 16.0, 28.0, 28.0);
+            if self.button("", ur, Btn::Flat, self.friends_scroll > 0) {
+                self.friends_scroll = self.friends_scroll.saturating_sub(1);
+            }
+            arrow(ur.x + 14.0, ur.y + 14.0, true, TEXT);
+            if self.button("", dr, Btn::Flat, self.friends_scroll < max_scroll) {
+                self.friends_scroll = (self.friends_scroll + 1).min(max_scroll);
+            }
+            arrow(dr.x + 14.0, dr.y + 14.0, false, TEXT);
+        }
+
+        if rows.is_empty() {
+            let lines = self.wrap(
+                "No friends yet. Add someone by their Minecraft name below - they need OverDrive too.",
+                14.0,
+                w - 36.0,
+                false,
+            );
+            for (i, l) in lines.iter().enumerate() {
+                self.text(l, x + 18.0, list_top + 24.0 + i as f32 * 20.0, 14.0, MUTED, false);
+            }
+        }
+
+        let in_my_party = |uuid: &str| soc.party.as_ref().map(|p| p.members.iter().any(|m| m.uuid == uuid)).unwrap_or(false);
+        let can_invite = soc.party.as_ref().map(|p| p.leader == account.uuid && p.members.len() < 8).unwrap_or(true);
+
+        for (i, row) in rows.iter().enumerate().skip(self.friends_scroll).take(visible) {
+            let ry = list_top + (i - self.friends_scroll) as f32 * row_h;
+            let r = Rect::new(x + 8.0, ry, w - 16.0, row_h - 4.0);
+            match row {
+                Row::Label(t) => {
+                    self.text(t, x + 18.0, ry + 34.0, 11.0, MUTED, true);
+                }
+                Row::Incoming(p) => {
+                    rrect(r.x, r.y, r.w, r.h, 10.0, PANEL2);
+                    self.draw_head(&p.uuid, r.x + 8.0, r.y + 7.0, 32.0);
+                    let n = self.fit(&p.name, 14.0, r.w - 150.0, true);
+                    self.text(&n, r.x + 48.0, r.y + 21.0, 14.0, TEXT, true);
+                    self.text("wants to be friends", r.x + 48.0, r.y + 37.0, 11.0, MUTED, false);
+                    if self.button("Yes", Rect::new(r.x + r.w - 98.0, r.y + 9.0, 50.0, 28.0), Btn::Primary, true) {
+                        let msg = format!("You and {} are friends now", p.name);
+                        start_social(self.shared.clone(), Some(account.clone()), Some(("/friends/accept".into(), json!({ "uuid": p.uuid }))), msg);
+                    }
+                    if self.button("No", Rect::new(r.x + r.w - 44.0, r.y + 9.0, 38.0, 28.0), Btn::Flat, true) {
+                        start_social(self.shared.clone(), Some(account.clone()), Some(("/friends/decline".into(), json!({ "uuid": p.uuid }))), String::new());
+                    }
+                }
+                Row::Friend(p) => {
+                    let hover = self.hovered(r);
+                    if hover {
+                        rrect(r.x, r.y, r.w, r.h, 10.0, PANEL2);
+                    }
+                    self.draw_head(&p.uuid, r.x + 8.0, r.y + 7.0, 32.0);
+                    let dot = match p.status.as_str() {
+                        "playing" => PINK,
+                        "online" => Color::new(0.35, 0.95, 0.55, 1.0),
+                        _ => Color::new(0.45, 0.40, 0.55, 1.0),
+                    };
+                    draw_circle(r.x + 39.0, r.y + 37.0, 6.0, PANEL);
+                    draw_circle(r.x + 39.0, r.y + 37.0, 4.0, dot);
+                    let buttons_w = if hover { 96.0 } else { 0.0 };
+                    let n = self.fit(&p.name, 14.0, r.w - 60.0 - buttons_w, true);
+                    self.text(&n, r.x + 52.0, r.y + 21.0, 14.0, if p.online() { TEXT } else { MUTED }, true);
+                    let (label, color) = status_label(p);
+                    let label = self.fit(&label, 11.0, r.w - 60.0 - buttons_w, false);
+                    self.text(&label, r.x + 52.0, r.y + 37.0, 11.0, color, false);
+                    if hover {
+                        let armed = self.remove_armed.as_deref() == Some(p.uuid.as_str());
+                        if armed {
+                            if self.button("Remove?", Rect::new(r.x + r.w - 86.0, r.y + 9.0, 80.0, 28.0), Btn::Flat, true) {
+                                let msg = format!("Removed {}", p.name);
+                                start_social(self.shared.clone(), Some(account.clone()), Some(("/friends/remove".into(), json!({ "uuid": p.uuid }))), msg);
+                                self.remove_armed = None;
+                            }
+                        } else {
+                            if !in_my_party(&p.uuid)
+                                && can_invite
+                                && self.button("Party", Rect::new(r.x + r.w - 96.0, r.y + 9.0, 58.0, 28.0), Btn::Primary, true)
+                            {
+                                let msg = format!("Invited {} to your party", p.name);
+                                start_social(self.shared.clone(), Some(account.clone()), Some(("/party/invite".into(), json!({ "uuid": p.uuid }))), msg);
+                            }
+                            if self.button("x", Rect::new(r.x + r.w - 34.0, r.y + 9.0, 28.0, 28.0), Btn::Flat, true) {
+                                self.remove_armed = Some(p.uuid.clone());
+                            }
+                        }
+                    } else if self.remove_armed.as_deref() == Some(p.uuid.as_str()) {
+                        self.remove_armed = None;
+                    }
+                }
+                Row::Outgoing(p) => {
+                    self.draw_head(&p.uuid, r.x + 8.0, r.y + 7.0, 32.0);
+                    let n = self.fit(&p.name, 14.0, r.w - 140.0, true);
+                    self.text(&n, r.x + 48.0, r.y + 21.0, 14.0, MUTED, true);
+                    self.text("Request sent", r.x + 48.0, r.y + 37.0, 11.0, MUTED, false);
+                    if self.button("Cancel", Rect::new(r.x + r.w - 72.0, r.y + 9.0, 66.0, 28.0), Btn::Flat, true) {
+                        start_social(self.shared.clone(), Some(account.clone()), Some(("/friends/cancel".into(), json!({ "uuid": p.uuid }))), String::new());
+                    }
+                }
+            }
+        }
+        self.scrollbar(x + w - 8.0, list_top, list_bottom - list_top, self.friends_scroll, visible, rows.len());
+    }
+
+    // ----- instance: picture, name, Play, settings, and what's installed -----
+
+    fn draw_instances(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
+        let Some(inst) = st.instance().cloned() else {
+            card(x, y, w, h, 14.0, PANEL);
+            self.text("Loading instances...", x + 22.0, y + 40.0, 16.0, MUTED, false);
+            return;
+        };
+        let idle = !st.busy && !st.running;
+        let dir = instances::dir(&inst.id);
+        let hh = 164.0;
+
+        // the ... menu sits on top of the page: keep clicks under it from reaching the page
+        let dots = Rect::new(x + w - 20.0 - 40.0, y + 20.0, 40.0, 56.0);
+        let menu = Rect::new(dots.x + dots.w - 210.0, dots.y + dots.h + 6.0, 210.0, 3.0 * 46.0 + 12.0);
+        let was_blocked = self.blocked;
+        if self.inst_menu && menu.contains(self.mouse) {
+            self.blocked = true;
+        }
+
+        rrect(x + 2.0, y + 6.0, w - 4.0, hh, 14.0, SHADOW);
+        grad_rrect(x, y, w, hh, 14.0, HERO_GLOW, PANEL);
+        let pic = hh - 40.0;
+        self.draw_instance_image(Some(&inst), x + 20.0, y + 20.0, pic);
+        let tx = x + 20.0 + pic + 22.0;
+
+        let gear = Rect::new(dots.x - 10.0 - 56.0, y + 20.0, 56.0, 56.0);
+        let pr = Rect::new(gear.x - 12.0 - 190.0, y + 20.0, 190.0, 56.0);
+        self.play_button(st, pr);
+        if self.button("", gear, Btn::Secondary, idle) {
+            self.open_edit(st, false);
+        }
+        icon_gear(gear.x + gear.w / 2.0, gear.y + gear.h / 2.0, if idle { TEXT } else { MUTED });
+        if self.button("", dots, Btn::Secondary, true) {
+            self.inst_menu = !self.inst_menu;
+        }
+        for i in 0..3 {
+            draw_circle(dots.x + dots.w / 2.0, dots.y + 18.0 + i as f32 * 10.0, 2.6, TEXT);
+        }
+
+        let name = self.fit(&inst.name, 26.0, pr.x - tx - 16.0, true);
+        self.text(&name, tx, y + 52.0, 26.0, TEXT, true);
+        let last = st.last_played.clone().unwrap_or_else(|| "Never".into());
+        let last = self.fit(&format!("Last played: {last}"), 15.0, pr.x - tx - 16.0, false);
+        self.text(&last, tx, y + 80.0, 15.0, MUTED, false);
+        let info = format!("Minecraft {}   |   {}", inst.version, if inst.fabric { "Fabric" } else { "Vanilla" });
+        self.text(&info, tx, y + 104.0, 14.0, PINK, false);
+        let n = st.instances.len();
+        if self.button("<", Rect::new(tx, y + hh - 20.0 - 32.0, 32.0, 32.0), Btn::Flat, idle && n > 1) {
+            self.select_instance((st.selected + n - 1) % n, st);
+        }
+        if self.button(">", Rect::new(tx + 38.0, y + hh - 20.0 - 32.0, 32.0, 32.0), Btn::Flat, idle && n > 1) {
+            self.select_instance((st.selected + 1) % n, st);
+        }
+        self.text(&format!("{} of {}", st.selected + 1, n), tx + 82.0, y + hh - 30.0, 13.0, MUTED, false);
+        let sw = x + w - 20.0 - (tx + 150.0);
+        if sw > 120.0 {
+            self.draw_status(st, tx + 150.0, y + hh - 34.0, sw);
+        }
+
+        // ----- what's installed -----
+        let cy = y + hh + GAP;
+        let ch = h - hh - GAP;
+        card(x, cy, w, ch, 14.0, PANEL);
+        let kind = self.kind;
+        let tab_w = ((w - 40.0 - 400.0 - 30.0) / 4.0).clamp(100.0, 170.0);
+        for (i, k) in Kind::ALL.iter().enumerate() {
+            let r = Rect::new(x + 20.0 + i as f32 * (tab_w + 10.0), cy + 18.0, tab_w, 40.0);
+            if self.toggle(k.label(), r, *k == kind, true) {
+                self.kind = *k;
+                self.installed_scroll = 0;
+            }
+        }
+        let bx = x + w - 20.0;
+        if self.button("Open folder", Rect::new(bx - 130.0, cy + 18.0, 130.0, 40.0), Btn::Flat, true) {
+            let path = if kind == Kind::DataPack { dir.join("saves") } else { mods::folder(&dir, kind, None) };
+            open_folder(&path);
+        }
+        let can_add = !(kind.needs_fabric() && !inst.fabric);
+        if self.button("Upload", Rect::new(bx - 130.0 - 10.0 - 110.0, cy + 18.0, 110.0, 40.0), Btn::Secondary, can_add && !st.mods_busy) {
+            start_upload(self.shared.clone(), kind, dir.clone(), inst.version.clone());
+        }
+        if self.button("+ Add more", Rect::new(bx - 130.0 - 10.0 - 110.0 - 10.0 - 140.0, cy + 18.0, 140.0, 40.0), Btn::Primary, can_add) {
+            self.open_page(Page::Mods, st);
+        }
+
+        let list_top = cy + 76.0;
+        let list_bottom = cy + ch - 34.0;
+        if !can_add {
+            rrect(x + 20.0, list_top, w - 40.0, 110.0, 12.0, PANEL2);
+            self.text(&format!("{} need Fabric", kind.label()), x + 42.0, list_top + 40.0, 20.0, TEXT, true);
+            self.text("This instance uses Vanilla. Switch it to Fabric to add these.", x + 42.0, list_top + 66.0, 14.0, MUTED, false);
+            if self.button("Switch to Fabric", Rect::new(x + w - 42.0 - 180.0, list_top + 34.0, 180.0, 42.0), Btn::Primary, !st.running) {
+                let id = inst.id.clone();
+                update(&self.shared, |s| {
+                    if let Some(i) = s.instances.iter_mut().find(|i| i.id == id) {
+                        i.fabric = true;
+                    }
+                    instances::save(&s.instances);
+                    save_settings(s);
+                });
+            }
+        } else {
+            let mine: Vec<&mods::InstalledMod> = st.installed.iter().filter(|m| m.kind() == kind).collect();
+            let cols = if w > 900.0 { 2 } else { 1 };
+            let gap = 12.0;
+            let cw = (w - 40.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+            let rh = 58.0;
+            let rows_visible = (((list_bottom - list_top + 8.0) / (rh + 8.0)).floor() as usize).max(1);
+            let total_rows = mine.len().div_ceil(cols);
+            let max_scroll = total_rows.saturating_sub(rows_visible);
+            self.installed_scroll = self.scroll_list(Rect::new(x, list_top, w, list_bottom - list_top), self.installed_scroll, max_scroll);
+            if mine.is_empty() {
+                self.text(&format!("No {} in this instance yet.", kind.label().to_lowercase()), x + 22.0, list_top + 24.0, 16.0, TEXT, true);
+                self.text("Press + Add more to get some from Modrinth, or Upload your own files.", x + 22.0, list_top + 48.0, 14.0, MUTED, false);
+            }
+            for (i, m) in mine.iter().enumerate() {
+                let row = i / cols;
+                if row < self.installed_scroll || row >= self.installed_scroll + rows_visible {
+                    continue;
+                }
+                let rx = x + 20.0 + (i % cols) as f32 * (cw + gap);
+                let ry = list_top + (row - self.installed_scroll) as f32 * (rh + 8.0);
+                rrect(rx, ry, cw, rh, 10.0, PANEL2);
+                self.draw_icon(m.icon_url.as_deref(), &m.title, rx + 8.0, ry + 8.0, 42.0);
+                let title = self.fit(&m.title, 15.0, cw - 160.0, true);
+                self.text(&title, rx + 60.0, ry + 26.0, 15.0, TEXT, true);
+                let note = match (&m.world, m.is_local()) {
+                    (Some(world), _) => format!("World: {world}"),
+                    (None, true) => "Your file".to_string(),
+                    (None, false) => "From Modrinth".to_string(),
+                };
+                let note = self.fit(&note, 12.0, cw - 160.0, false);
+                self.text(&note, rx + 60.0, ry + 44.0, 12.0, MUTED, false);
+                if self.button("Remove", Rect::new(rx + cw - 92.0, ry + 13.0, 82.0, 32.0), Btn::Flat, !st.mods_busy) {
+                    let list = mods::remove(&dir, m);
+                    let title = m.title.clone();
+                    update(&self.shared, |s| {
+                        s.mods_status = format!("Removed {title}");
+                        s.mods_status_error = false;
+                        s.installed = list;
+                    });
+                }
+            }
+            self.scrollbar(x + w - 10.0, list_top, list_bottom - list_top, self.installed_scroll, rows_visible, total_rows);
+        }
+        if !st.mods_status.is_empty() {
+            let s = self.fit(&st.mods_status, 13.0, w - 44.0, false);
+            self.text(&s, x + 22.0, cy + ch - 12.0, 13.0, if st.mods_status_error { ERR } else { MUTED }, false);
+        }
+
+        // the ... menu
+        self.blocked = was_blocked;
+        if self.inst_menu {
+            card(menu.x, menu.y, menu.w, menu.h, 12.0, Color::new(0.17, 0.12, 0.27, 0.98));
+            let items = ["New instance", "Edit instance", "Open instance folder"];
+            for (i, label) in items.iter().enumerate() {
+                let r = Rect::new(menu.x + 6.0, menu.y + 6.0 + i as f32 * 46.0, menu.w - 12.0, 40.0);
+                if self.button(label, r, Btn::Flat, idle || i == 2) {
+                    self.inst_menu = false;
+                    match i {
+                        0 => self.open_edit(st, true),
+                        1 => self.open_edit(st, false),
+                        _ => open_folder(&dir),
+                    }
+                }
+            }
+            if self.clicked && !menu.contains(self.mouse) && !dots.contains(self.mouse) {
+                self.inst_menu = false;
+            }
+        }
+    }
+
+    // ----- mods / texture packs / shaders / data packs (find new ones) -----
 
     fn draw_mods(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
         card(x, y, w, h, 14.0, PANEL);
@@ -1991,40 +2542,44 @@ impl App {
         let version = inst.version.clone();
         let kind = self.kind;
 
-        // header
-        self.draw_instance_image(Some(&inst), x + 22.0, y + 16.0, 44.0);
-        let title = self.fit(&inst.name, 22.0, w * 0.35, true);
-        self.text(&title, x + 78.0, y + 36.0, 22.0, TEXT, true);
-        let sub = format!("Minecraft {}  |  {}", inst.version, if inst.fabric { "Fabric" } else { "Vanilla" });
-        self.text(&sub, x + 78.0, y + 56.0, 13.0, MUTED, false);
-        if !st.mods_status.is_empty() {
-            let status = self.fit(&st.mods_status, 14.0, w * 0.42, false);
-            self.text_right(&status, x + w - 22.0, y + 44.0, 14.0, if st.mods_status_error { ERR } else { MUTED }, false);
-        }
-
-        // tabs
-        let tab_y = y + 78.0;
-        let tab_w = ((w - 44.0 - 30.0) / 4.0).min(190.0);
+        // tabs + search
+        let tab_w = ((w - 44.0 - 16.0 - 110.0 - 280.0 - 30.0) / 4.0).clamp(104.0, 160.0);
         for (i, k) in Kind::ALL.iter().enumerate() {
-            let r = Rect::new(x + 22.0 + i as f32 * (tab_w + 10.0), tab_y, tab_w, 40.0);
+            let r = Rect::new(x + 22.0 + i as f32 * (tab_w + 10.0), y + 18.0, tab_w, 44.0);
             if self.toggle(k.label(), r, *k == kind, !st.mods_busy) {
                 self.kind = *k;
                 self.refresh_content(st);
             }
         }
+        let sx = x + 22.0 + 4.0 * (tab_w + 10.0) + 6.0;
+        let sr = Rect::new(sx, y + 18.0, x + w - 22.0 - 110.0 - 10.0 - sx, 44.0);
+        let search_text = self.search_text.clone();
+        self.text_box(sr, &search_text, &format!("Search {}...", kind.label().to_lowercase()), Focus::Search);
+        let enter = self.focus == Focus::Search && !self.blocked && is_key_pressed(KeyCode::Enter);
+        let go = self.button("Search", Rect::new(sr.x + sr.w + 10.0, y + 18.0, 110.0, 44.0), Btn::Primary, !st.mods_busy);
+        if (go || enter) && !st.mods_busy {
+            self.search_query = self.search_text.clone();
+            self.results_scroll = 0;
+            start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), 0);
+        }
 
-        // mods and shaders need Fabric
+        let sub = format!(
+            "Adding to {}  -  Minecraft {}  -  {}",
+            inst.name,
+            inst.version,
+            if inst.fabric { "Fabric" } else { "Vanilla" }
+        );
+        let sub = self.fit(&sub, 13.0, w * 0.55, false);
+        self.text(&sub, x + 24.0, y + 84.0, 13.0, MUTED, false);
+        if !st.mods_status.is_empty() {
+            let status = self.fit(&st.mods_status, 13.0, w * 0.4, false);
+            self.text_right(&status, x + w - 22.0, y + 84.0, 13.0, if st.mods_status_error { ERR } else { PINK }, false);
+        }
+
         if kind.needs_fabric() && !inst.fabric {
-            let ny = tab_y + 70.0;
+            let ny = y + 108.0;
             rrect(x + 22.0, ny, w - 44.0, 120.0, 12.0, PANEL2);
-            self.text(
-                &format!("{} need Fabric", kind.label()),
-                x + 44.0,
-                ny + 40.0,
-                20.0,
-                TEXT,
-                true,
-            );
+            self.text(&format!("{} need Fabric", kind.label()), x + 44.0, ny + 40.0, 20.0, TEXT, true);
             self.text(
                 &format!("\"{}\" uses Vanilla. Switch it to Fabric to add {}.", inst.name, kind.label().to_lowercase()),
                 x + 44.0,
@@ -2051,61 +2606,45 @@ impl App {
             return;
         }
 
-        // search + upload
-        let sy = tab_y + 54.0;
-        let sr = Rect::new(x + 22.0, sy, w - 44.0 - 130.0 - 140.0, 44.0);
-        let search_text = self.search_text.clone();
-        self.text_box(sr, &search_text, &format!("Search {}...", kind.label().to_lowercase()), Focus::Search);
-        let enter = self.focus == Focus::Search && !self.blocked && is_key_pressed(KeyCode::Enter);
-        let go = self.button("Search", Rect::new(sr.x + sr.w + 10.0, sy, 120.0, 44.0), Btn::Primary, !st.mods_busy);
-        if (go || enter) && !st.mods_busy {
-            self.search_query = self.search_text.clone();
-            self.results_scroll = 0;
-            start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), 0);
-        }
-        if self.button("Upload", Rect::new(sr.x + sr.w + 140.0, sy, 130.0, 44.0), Btn::Secondary, !st.mods_busy) {
-            start_upload(self.shared.clone(), kind, dir.clone(), version.clone());
-        }
-
-        // columns
-        let top = sy + 62.0;
-        let bottom = y + h - 62.0;
-        let lx = x + 22.0;
-        let lw = ((w - 66.0) * 0.62).floor();
-        let rx = lx + lw + 22.0;
-        let rw = x + w - 22.0 - rx;
-        let list_top = top + 12.0;
-
-        // ----- results -----
-        self.text("FROM MODRINTH", lx, top, 12.0, MUTED, true);
+        // grid of results
         let results: &[mods::Hit] = if st.results_kind == Some(kind) { &st.search_results } else { &[] };
-        let stride = 72.0;
-        let row_h = 64.0;
-        let visible = ((bottom - list_top + 8.0) / stride).floor().max(1.0) as usize;
-        let max_scroll = results.len().saturating_sub(visible);
-        self.results_scroll = self.scroll_list(Rect::new(lx, list_top, lw, bottom - list_top), self.results_scroll, max_scroll);
-        for (i, hit) in results.iter().enumerate().skip(self.results_scroll).take(visible) {
-            let ry = list_top + (i - self.results_scroll) as f32 * stride;
-            let row_w = lw - 12.0;
-            rrect(lx, ry, row_w, row_h, 10.0, PANEL2);
-            self.draw_icon(hit.icon_url.as_deref(), &hit.title, lx + 8.0, ry + 8.0, 48.0);
-
-            let btn = Rect::new(lx + row_w - 112.0, ry + 15.0, 100.0, 34.0);
-            let tx = lx + 68.0;
-            let max_w = btn.x - tx - 12.0;
-            let title = self.fit(&hit.title, 16.0, max_w * 0.62, true);
-            self.text(&title, tx, ry + 28.0, 16.0, TEXT, true);
+        let gy = y + 100.0;
+        let gb = y + h - 66.0;
+        let gap = 14.0;
+        let cols = (((w - 44.0 + gap) / (320.0 + gap)).floor() as usize).max(1);
+        let cw = (w - 44.0 - gap * (cols as f32 - 1.0)) / cols as f32;
+        let card_h = 118.0;
+        let rows_visible = (((gb - gy + gap) / (card_h + gap)).floor() as usize).max(1);
+        let total_rows = results.len().div_ceil(cols);
+        let max_scroll = total_rows.saturating_sub(rows_visible);
+        self.results_scroll = self.scroll_list(Rect::new(x, gy, w, gb - gy), self.results_scroll, max_scroll);
+        for (i, hit) in results.iter().enumerate() {
+            let row = i / cols;
+            if row < self.results_scroll || row >= self.results_scroll + rows_visible {
+                continue;
+            }
+            let cx = x + 22.0 + (i % cols) as f32 * (cw + gap);
+            let cy = gy + (row - self.results_scroll) as f32 * (card_h + gap);
+            let r = Rect::new(cx, cy, cw, card_h);
+            rrect(r.x, r.y, r.w, r.h, 12.0, if self.hovered(r) { PANEL3 } else { PANEL2 });
+            self.draw_icon(hit.icon_url.as_deref(), &hit.title, cx + 12.0, cy + 12.0, 64.0);
+            let tx = cx + 90.0;
+            let title = self.fit(&hit.title, 16.0, cw - 102.0, true);
+            self.text(&title, tx, cy + 30.0, 16.0, TEXT, true);
             let downloads = if hit.downloads >= 1_000_000 {
-                format!("{}M downloads", hit.downloads / 1_000_000)
+                format!("{:.1}M downloads", hit.downloads as f64 / 1_000_000.0)
             } else {
                 format!("{}K downloads", hit.downloads / 1_000)
             };
-            let title_w = self.tw(&title, 16.0, true);
-            self.text(&downloads, tx + title_w + 10.0, ry + 28.0, 12.0, MUTED, false);
-            let desc = self.fit(&hit.description, 13.0, max_w, false);
-            self.text(&desc, tx, ry + 48.0, 13.0, MUTED, false);
-
-            // data packs can be added to more than one world, so they never show "Installed"
+            self.text(&downloads, tx, cy + 48.0, 12.0, PINK, false);
+            let lines = self.wrap(&hit.description, 13.0, cw - 102.0, false);
+            if let Some(l) = lines.first() {
+                self.text(l, tx, cy + 70.0, 13.0, MUTED, false);
+            }
+            if let Some(l) = lines.get(1) {
+                let l = self.fit(l, 13.0, cw - 102.0 - 112.0, false);
+                self.text(&l, tx, cy + 88.0, 13.0, MUTED, false);
+            }
             let installed = kind != Kind::DataPack && st.installed.iter().any(|m| m.project_id == hit.id);
             let label = if installed {
                 "Installed"
@@ -2115,7 +2654,7 @@ impl App {
                 "Install"
             };
             let style = if installed { Btn::Secondary } else { Btn::Primary };
-            if self.button(label, btn, style, !installed && !st.mods_busy) {
+            if self.button(label, Rect::new(cx + cw - 12.0 - 100.0, cy + card_h - 12.0 - 32.0, 100.0, 32.0), style, !installed && !st.mods_busy) {
                 if kind == Kind::DataPack {
                     update(&self.shared, |s| s.pending_datapack = Some(PendingPack::Hit(hit.clone())));
                     self.world_scroll = 0;
@@ -2124,69 +2663,29 @@ impl App {
                 }
             }
         }
-        if results.is_empty() && st.mods_busy {
-            self.text("Loading...", lx, list_top + 24.0, 14.0, MUTED, false);
+        if results.is_empty() {
+            let msg = if st.mods_busy { "Loading..." } else { "Nothing found. Try another search." };
+            self.text(msg, x + 24.0, gy + 30.0, 15.0, MUTED, false);
         }
-        self.scrollbar(lx + lw - 6.0, list_top, bottom - list_top - 8.0, self.results_scroll, visible, results.len());
+        self.scrollbar(x + w - 10.0, gy, gb - gy, self.results_scroll, rows_visible, total_rows);
 
-        // pages: < Back   Page 1 of 9   Next >
+        // <- Page ->
         let page_size = mods::PAGE_SIZE;
         let total = if st.results_kind == Some(kind) { st.search_total } else { 0 };
         let offset = if st.results_kind == Some(kind) { st.search_offset } else { 0 };
         let page = offset / page_size + 1;
         let pages = total.div_ceil(page_size).max(1);
-        let py = bottom + 10.0;
-        if self.button("<  Back", Rect::new(lx, py, 110.0, 38.0), Btn::Secondary, offset > 0 && !st.mods_busy) {
+        let py = y + h - 54.0;
+        let mid = x + w / 2.0;
+        if self.button("<", Rect::new(mid - 120.0, py, 48.0, 38.0), Btn::Secondary, offset > 0 && !st.mods_busy) {
             self.results_scroll = 0;
             start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), offset - page_size);
         }
-        self.text_center(&format!("Page {page} of {pages}"), lx + (lw - 12.0) / 2.0, py + 25.0, 14.0, MUTED, true);
+        self.text_center(&format!("Page {page} of {pages}"), mid, py + 25.0, 15.0, TEXT, true);
         let has_next = offset + page_size < total;
-        if self.button("Next  >", Rect::new(lx + lw - 12.0 - 110.0, py, 110.0, 38.0), Btn::Secondary, has_next && !st.mods_busy) {
+        if self.button(">", Rect::new(mid + 72.0, py, 48.0, 38.0), Btn::Secondary, has_next && !st.mods_busy) {
             self.results_scroll = 0;
             start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), offset + page_size);
-        }
-
-        // ----- installed -----
-        let mine: Vec<&mods::InstalledMod> = st.installed.iter().filter(|m| m.kind() == kind).collect();
-        self.text(&format!("IN THIS INSTANCE ({})", mine.len()), rx, top, 12.0, MUTED, true);
-        let istride = 54.0;
-        let ivisible = ((bottom - list_top + 6.0) / istride).floor().max(1.0) as usize;
-        let imax = mine.len().saturating_sub(ivisible);
-        self.installed_scroll = self.scroll_list(Rect::new(rx, list_top, rw, bottom - list_top), self.installed_scroll, imax);
-        if mine.is_empty() {
-            self.text(&format!("No {} yet.", kind.label().to_lowercase()), rx, list_top + 24.0, 14.0, MUTED, false);
-            self.text("Install from the list or press Upload.", rx, list_top + 44.0, 14.0, MUTED, false);
-        }
-        for (i, m) in mine.iter().enumerate().skip(self.installed_scroll).take(ivisible) {
-            let ry = list_top + (i - self.installed_scroll) as f32 * istride;
-            let row_w = rw - 12.0;
-            rrect(rx, ry, row_w, 48.0, 10.0, PANEL2);
-            self.draw_icon(m.icon_url.as_deref(), &m.title, rx + 6.0, ry + 6.0, 36.0);
-            let title = self.fit(&m.title, 14.0, row_w - 140.0, true);
-            self.text(&title, rx + 52.0, ry + 22.0, 14.0, TEXT, true);
-            let note = match (&m.world, m.is_local()) {
-                (Some(world), _) => format!("World: {world}"),
-                (None, true) => "Your file".to_string(),
-                (None, false) => "Modrinth".to_string(),
-            };
-            let note = self.fit(&note, 12.0, row_w - 140.0, false);
-            self.text(&note, rx + 52.0, ry + 39.0, 12.0, MUTED, false);
-            if self.button("Remove", Rect::new(rx + row_w - 84.0, ry + 9.0, 76.0, 30.0), Btn::Flat, !st.mods_busy) {
-                let list = mods::remove(&dir, m);
-                let title = m.title.clone();
-                update(&self.shared, |s| {
-                    s.mods_status = format!("Removed {title}");
-                    s.mods_status_error = false;
-                    s.installed = list;
-                });
-            }
-        }
-        self.scrollbar(rx + rw - 6.0, list_top, bottom - list_top - 8.0, self.installed_scroll, ivisible, mine.len());
-        let folder_label = if kind == Kind::DataPack { "Open worlds folder" } else { "Open folder" };
-        if self.button(folder_label, Rect::new(rx, py, rw - 12.0, 38.0), Btn::Secondary, true) {
-            let path = if kind == Kind::DataPack { dir.join("saves") } else { mods::folder(&dir, kind, None) };
-            open_folder(&path);
         }
     }
 
@@ -2451,17 +2950,20 @@ impl App {
             return;
         };
         let busy = st.skin_busy;
+        let ok = !busy && !st.running;
         let profile = st.skin_profile.clone().unwrap_or_default();
 
-        // ---- left: your skin ----
-        let lw = 300.0_f32.min(w * 0.36);
+        // ---- left: you ----
+        let lw = 300.0_f32.min(w * 0.32);
         card(x, y, lw, h, 14.0, PANEL);
-        self.text("Your skin", x + 22.0, y + 40.0, 22.0, TEXT, true);
-        self.text(&account.name, x + 22.0, y + 62.0, 14.0, PINK, true);
-        let u = ((h - 170.0) / 32.0).min((lw - 60.0) / 16.0).clamp(4.0, 11.0);
+        self.text(&account.name, x + 22.0, y + 40.0, 22.0, TEXT, true);
+        let model = if profile.slim { "Slim arms (Alex)" } else { "Classic arms (Steve)" };
+        self.text(model, x + 22.0, y + 62.0, 13.0, PINK, false);
+        let u = ((h - 140.0) / 32.0).min((lw - 60.0) / 16.0).clamp(4.0, 12.0);
         let (fw, fh) = (16.0 * u, 32.0 * u);
         let fx = x + (lw - fw) / 2.0;
-        let fy = y + 84.0 + (h - 170.0 - fh) / 2.0;
+        let fy = y + 84.0 + (h - 120.0 - fh) / 2.0;
+        glow(fx + fw / 2.0, fy + fh / 2.0, fh * 0.6, ACCENT, 0.16);
         draw_ellipse(fx + fw / 2.0, fy + fh + 6.0, fw * 0.45, 7.0, 0.0, Color::new(0.0, 0.0, 0.0, 0.35));
         match profile.skin_url.as_ref().and_then(|url| self.icons.get(&format!("skin:{url}"))) {
             Some(tex) => App::draw_skin_figure(tex, profile.slim, fx, fy, u),
@@ -2471,39 +2973,34 @@ impl App {
                 self.text_center(msg, fx + fw / 2.0, fy + fh / 2.0, 14.0, MUTED, false);
             }
         }
-        let model = if profile.slim { "Slim arms (Alex)" } else { "Classic arms (Steve)" };
-        self.text_center(model, x + lw / 2.0, y + h - 30.0, 13.0, MUTED, false);
 
-        // ---- right: change skin + capes ----
+        // ---- right: buttons, your skins, capes ----
         let rx = x + lw + GAP;
         let rw = w - lw - GAP;
         card(rx, y, rw, h, 14.0, PANEL);
-        let mut cy = y + 40.0;
-        self.text("Change skin", rx + 22.0, cy, 22.0, TEXT, true);
-        cy += 20.0;
-        self.text("Use a 64x64 PNG skin, or make one in the Skin editor, download it, then Upload skin. It shows next time you join a world.", rx + 22.0, cy + 4.0, 13.0, MUTED, false);
-        cy += 22.0;
+        self.text("Skins", rx + 22.0, y + 40.0, 22.0, TEXT, true);
+        self.text("Click a skin to wear it", rx + 22.0, y + 62.0, 13.0, MUTED, false);
 
-        let ok = !busy && !st.running;
-        if self.button("Upload skin...", Rect::new(rx + 22.0, cy, 170.0, 42.0), Btn::Primary, ok) {
-            let slim = profile.slim;
-            skin_job(self.shared.clone(), Some(account.clone()), "Choose a skin file...", "Skin changed!", move |agent, acc| {
-                let file = rfd::FileDialog::new().set_title("Choose a skin (64x64 PNG)").add_filter("Skin", &["png"]).pick_file();
-                let Some(file) = file else { return Ok(false) };
-                let png = skins::check_skin(&file)?;
-                skins::upload_skin(agent, acc, &png, slim)?;
+        // top-right buttons: Skin editor, Reset, Classic | Slim
+        let mut bx = rx + rw - 22.0;
+        bx -= 120.0;
+        if self.button("Skin editor", Rect::new(bx, y + 18.0, 120.0, 40.0), Btn::Secondary, true) {
+            open_url("https://www.minecraftskins.com/skin-editor/");
+        }
+        bx -= 10.0 + 110.0;
+        if self.button("Reset skin", Rect::new(bx, y + 18.0, 110.0, 40.0), Btn::Secondary, ok) {
+            skin_job(self.shared.clone(), Some(account.clone()), "Resetting your skin...", "Skin reset to the default.", |agent, acc| {
+                skins::reset_skin(agent, acc)?;
                 Ok(true)
             });
         }
-        // classic / slim
-        let sx = rx + 22.0 + 170.0 + 12.0;
-        rrect(sx, cy, 220.0, 42.0, 10.0, PANEL2);
+        bx -= 10.0 + 200.0;
+        rrect(bx, y + 18.0, 200.0, 40.0, 10.0, PANEL2);
         let have_url = profile.skin_url.clone();
-        for (i, (label, slim)) in [("Classic arms", false), ("Slim arms", true)].iter().enumerate() {
-            let r = Rect::new(sx + 4.0 + i as f32 * 106.0, cy + 4.0, 106.0, 34.0);
+        for (i, (label, slim)) in [("Classic", false), ("Slim", true)].iter().enumerate() {
+            let r = Rect::new(bx + 4.0 + i as f32 * 96.0, y + 22.0, 96.0, 32.0);
             let active = profile.slim == *slim;
-            let style = if active { Btn::Primary } else { Btn::Flat };
-            if self.button(label, r, style, ok && !active && have_url.is_some()) {
+            if self.toggle(label, r, active, ok && have_url.is_some()) {
                 let url = have_url.clone().unwrap_or_default();
                 let slim = *slim;
                 skin_job(self.shared.clone(), Some(account.clone()), "Changing arm style...", "Arm style changed!", move |agent, acc| {
@@ -2512,43 +3009,111 @@ impl App {
                 });
             }
         }
-        if self.button("Skin editor", Rect::new(sx + 232.0 + 130.0 + 12.0, cy, 140.0, 42.0), Btn::Secondary, true) {
-            open_url("https://www.minecraftskins.com/skin-editor/");
-        }
-        if self.button("Reset skin", Rect::new(sx + 232.0, cy, 130.0, 42.0), Btn::Secondary, ok) {
-            skin_job(self.shared.clone(), Some(account.clone()), "Resetting your skin...", "Skin reset to the default.", |agent, acc| {
-                skins::reset_skin(agent, acc)?;
-                Ok(true)
-            });
-        }
-        cy += 42.0 + 34.0;
 
-        // capes
-        draw_line(rx + 22.0, cy - 16.0, rx + rw - 22.0, cy - 16.0, 1.0, PANEL2);
-        self.text("Cape", rx + 22.0, cy + 8.0, 22.0, TEXT, true);
-        cy += 26.0;
-        let (tw, th) = (112.0, 156.0);
-        let per_row = (((rw - 44.0 + 12.0) / (tw + 12.0)).floor() as usize).max(1);
+        // capes take the bottom row
+        let cape_tile = (100.0, 140.0);
+        let cape_area = 34.0 + cape_tile.1 + 12.0;
+        let grid_top = y + 84.0;
+        let grid_bottom = y + h - 30.0 - cape_area;
+
+        // ---- your skins: Upload + first, then saved ones ----
+        let (tw, th, gap) = (104.0, 146.0, 12.0);
+        let per_row = (((rw - 44.0 + gap) / (tw + gap)).floor() as usize).max(1);
+        let rows_visible = (((grid_bottom - grid_top + gap) / (th + gap)).floor() as usize).max(1);
+        let count = st.skin_library.len() + 1;
+        let total_rows = count.div_ceil(per_row);
+        let max_scroll = total_rows.saturating_sub(rows_visible);
+        self.skins_scroll = self.scroll_list(Rect::new(rx, grid_top, rw, grid_bottom - grid_top), self.skins_scroll, max_scroll);
+        for i in 0..count {
+            let row = i / per_row;
+            if row < self.skins_scroll || row >= self.skins_scroll + rows_visible {
+                continue;
+            }
+            let tx = rx + 22.0 + (i % per_row) as f32 * (tw + gap);
+            let ty = grid_top + (row - self.skins_scroll) as f32 * (th + gap);
+            let r = Rect::new(tx, ty, tw, th);
+            let hover = self.hovered(r) && ok;
+            if i == 0 {
+                // Upload +
+                rrect(tx, ty, tw, th, 12.0, if hover { PANEL3 } else { PANEL2 });
+                draw_rectangle_lines(tx + 6.0, ty + 6.0, tw - 12.0, th - 12.0, 2.0, Color::new(PINK.r, PINK.g, PINK.b, 0.55));
+                self.text_center("+", tx + tw / 2.0, ty + th / 2.0 + 4.0, 44.0, PINK, true);
+                self.text_center("Upload", tx + tw / 2.0, ty + th - 22.0, 14.0, TEXT, true);
+                if self.hit(hover) {
+                    let slim = profile.slim;
+                    skin_job(self.shared.clone(), Some(account.clone()), "Choose a skin file...", "Skin changed!", move |agent, acc| {
+                        let file = rfd::FileDialog::new().set_title("Choose a skin (64x64 PNG)").add_filter("Skin", &["png"]).pick_file();
+                        let Some(file) = file else { return Ok(false) };
+                        let png = skins::check_skin(&file)?;
+                        skins::upload_skin(agent, acc, &png, slim)?;
+                        skins::add_to_library(&png, slim);
+                        Ok(true)
+                    });
+                }
+                continue;
+            }
+            let saved = st.skin_library[i - 1].clone();
+            let wearing = st.skin_current.as_deref() == Some(saved.file.as_str());
+            rrect(tx, ty, tw, th, 12.0, if hover && !wearing { PANEL3 } else { PANEL2 });
+            if wearing {
+                draw_rectangle_lines(tx + 1.0, ty + 1.0, tw - 2.0, th - 2.0, 2.0, PINK);
+            }
+            let su = ((th - 40.0) / 32.0).min((tw - 24.0) / 16.0);
+            let (sfw, sfh) = (16.0 * su, 32.0 * su);
+            let key = format!("skinlib:{}", saved.file);
+            match self.icons.get(&key) {
+                Some(tex) => App::draw_skin_figure(tex, saved.slim, tx + (tw - sfw) / 2.0, ty + 10.0, su),
+                None => rrect(tx + (tw - sfw) / 2.0, ty + 10.0, sfw, sfh, 6.0, PANEL3),
+            }
+            let label = if wearing { "Wearing" } else if saved.slim { "Slim" } else { "Classic" };
+            self.text_center(label, tx + tw / 2.0, ty + th - 10.0, 12.0, if wearing { PINK } else { MUTED }, wearing);
+            // delete (x) on hover
+            let del = Rect::new(tx + tw - 28.0, ty + 6.0, 22.0, 22.0);
+            let mut deleting = false;
+            if hover && !wearing {
+                deleting = self.button("x", del, Btn::Flat, true);
+                if deleting {
+                    skins::remove_from_library(&saved.file);
+                    update(&self.shared, |s| s.skin_library = skins::library());
+                }
+            }
+            if !deleting && !wearing && !del.contains(self.mouse) && self.hit(hover) {
+                let file = saved.file.clone();
+                let slim = saved.slim;
+                skin_job(self.shared.clone(), Some(account.clone()), "Changing your skin...", "Skin changed!", move |agent, acc| {
+                    let png = std::fs::read(skins::library_dir().join(&file)).map_err(|e| format!("Couldn't read that skin: {e}"))?;
+                    skins::upload_skin(agent, acc, &png, slim)?;
+                    Ok(true)
+                });
+            }
+        }
+        self.scrollbar(rx + rw - 10.0, grid_top, grid_bottom - grid_top, self.skins_scroll, rows_visible, total_rows);
+
+        // ---- capes ----
+        let cy = grid_bottom + 10.0;
+        draw_line(rx + 22.0, cy - 4.0, rx + rw - 22.0, cy - 4.0, 1.0, PANEL2);
+        self.text("Cape", rx + 22.0, cy + 22.0, 18.0, TEXT, true);
+        let (ctw, cth) = cape_tile;
         let any_active = profile.capes.iter().any(|c| c.active);
         let mut tiles: Vec<(Option<skins::Cape>, bool)> = vec![(None, !any_active)];
         tiles.extend(profile.capes.iter().cloned().map(|c| {
             let a = c.active;
             (Some(c), a)
         }));
+        let ty = cy + 34.0;
         for (i, (cape, active)) in tiles.iter().enumerate() {
-            let tx = rx + 22.0 + (i % per_row) as f32 * (tw + 12.0);
-            let ty = cy + (i / per_row) as f32 * (th + 12.0);
-            if ty + th > y + h - 40.0 {
+            let tx = rx + 22.0 + i as f32 * (ctw + 12.0);
+            if tx + ctw > rx + rw - 12.0 {
                 break;
             }
-            let r = Rect::new(tx, ty, tw, th);
+            let r = Rect::new(tx, ty, ctw, cth);
             let hover = self.hovered(r) && ok;
-            rrect(tx, ty, tw, th, 12.0, if hover { PANEL3 } else { PANEL2 });
+            rrect(tx, ty, ctw, cth, 12.0, if hover { PANEL3 } else { PANEL2 });
             if *active {
-                draw_rectangle_lines(tx + 1.0, ty + 1.0, tw - 2.0, th - 2.0, 2.0, PINK);
+                draw_rectangle_lines(tx + 1.0, ty + 1.0, ctw - 2.0, cth - 2.0, 2.0, PINK);
             }
-            let (pw, ph) = (60.0, 96.0);
-            let (px, py) = (tx + (tw - pw) / 2.0, ty + 14.0);
+            let (pw, ph) = (50.0, 80.0);
+            let (px, py) = (tx + (ctw - pw) / 2.0, ty + 12.0);
             match cape {
                 Some(c) => match self.icons.get(&format!("cape:{}", c.id)) {
                     Some(tex) => {
@@ -2569,13 +3134,13 @@ impl App {
                 },
                 None => {
                     rrect(px, py, pw, ph, 6.0, PANEL3);
-                    draw_line(px + 12.0, py + 20.0, px + pw - 12.0, py + ph - 20.0, 3.0, MUTED);
+                    draw_line(px + 10.0, py + 16.0, px + pw - 10.0, py + ph - 16.0, 3.0, MUTED);
                 }
             }
             let name = cape.as_ref().map(|c| c.alias.clone()).unwrap_or_else(|| "No cape".into());
-            let name = self.fit(&name, 13.0, tw - 12.0, true);
-            self.text_center(&name, tx + tw / 2.0, ty + th - 26.0, 13.0, TEXT, true);
-            self.text_center(if *active { "Wearing" } else { "Click to wear" }, tx + tw / 2.0, ty + th - 10.0, 11.0, if *active { PINK } else { MUTED }, false);
+            let name = self.fit(&name, 12.0, ctw - 10.0, true);
+            self.text_center(&name, tx + ctw / 2.0, ty + cth - 26.0, 12.0, TEXT, true);
+            self.text_center(if *active { "Wearing" } else { "Click to wear" }, tx + ctw / 2.0, ty + cth - 10.0, 11.0, if *active { PINK } else { MUTED }, false);
             if self.hit(hover && !*active) {
                 let id = cape.as_ref().map(|c| c.id.clone());
                 skin_job(self.shared.clone(), Some(account.clone()), "Changing your cape...", "Cape changed!", move |agent, acc| {
@@ -2584,18 +3149,10 @@ impl App {
                 });
             }
         }
-        if profile.capes.is_empty() && !busy && st.skin_profile.is_some() {
-            let ty = cy + th + 18.0;
-            self.text("You don't own any Minecraft capes yet. Capes come from Mojang (Migrator, events, Minecon...).", rx + 22.0, ty, 13.0, MUTED, false);
-        }
 
-        // status
         if !st.skin_status.is_empty() {
             let s = self.fit(&st.skin_status, 14.0, rw - 44.0, false);
-            self.text(&s, rx + 22.0, y + h - 22.0, 14.0, if st.skin_error { ERR } else { PINK }, false);
-        }
-        if !busy && self.button("Refresh", Rect::new(rx + rw - 22.0 - 110.0, y + 16.0, 110.0, 36.0), Btn::Flat, true) {
-            start_skin_load(self.shared.clone(), Some(account.clone()), String::new());
+            self.text(&s, rx + 22.0, y + h - 12.0, 14.0, if st.skin_error { ERR } else { PINK }, false);
         }
     }
 
@@ -2636,8 +3193,8 @@ impl App {
         row(
             self,
             ry,
-            "Performance mods",
-            "Adds Sodium, Lithium, FerriteCore, Entity Culling, ImmediatelyFast, ModernFix and Dynamic FPS to Fabric instances.",
+            "Max FPS mode",
+            "12 speed mods (Sodium, Lithium, C2ME and more), fast game settings, tuned Java and higher priority.",
         );
         if self.switch(Rect::new(right - 52.0, ry + 22.0, 52.0, 28.0), st.perf_mods, idle) {
             update(&self.shared, |s| {
@@ -2991,13 +3548,21 @@ async fn main() {
         focus: Focus::None,
         results_scroll: 0,
         installed_scroll: 0,
-        instances_scroll: 0,
         world_scroll: 0,
         home_scroll: 0.0,
         home_target: 0.0,
         shop_scroll: 0.0,
         account_menu: false,
         edit: None,
+        friend_name: String::new(),
+        friends_scroll: 0,
+        remove_armed: None,
+        inst_menu: false,
+        skins_scroll: 0,
+        tooltip: None,
+        last_social: -1000.0,
+        last_presence: -1000.0,
+        was_running: false,
         click: load_sound_from_bytes(CLICK_WAV).await.ok(),
         clicked_ui: Cell::new(false),
         content_clip: false,
@@ -3016,6 +3581,7 @@ async fn main() {
             }
             match app.focus {
                 Focus::Search if app.search_text.len() < 60 => app.search_text.push(c),
+                Focus::AddFriend if app.friend_name.len() < 16 && (c.is_ascii_alphanumeric() || c == '_') => app.friend_name.push(c),
                 Focus::Name => {
                     if let Some(e) = &mut app.edit {
                         if e.name.chars().count() < 32 {
@@ -3036,6 +3602,9 @@ async fn main() {
                         e.name.pop();
                     }
                 }
+                Focus::AddFriend => {
+                    app.friend_name.pop();
+                }
                 Focus::None => {}
             }
         }
@@ -3044,7 +3613,7 @@ async fn main() {
         let ready = shared.lock().map(|mut s| std::mem::take(&mut s.icon_queue)).unwrap_or_default();
         for (key, w, h, raw) in ready {
             let tex = Texture2D::from_rgba8(w as u16, h as u16, &raw);
-            let pixel_art = key.starts_with("skin:") || key.starts_with("cape:");
+            let pixel_art = key.starts_with("skin:") || key.starts_with("cape:") || key.starts_with("skinlib:");
             tex.set_filter(if pixel_art { FilterMode::Nearest } else { FilterMode::Linear });
             app.icons.insert(key, tex);
         }
@@ -3063,6 +3632,25 @@ async fn main() {
                     app.head = Some(tex);
                 }
                 app.head_uuid = uuid.clone();
+            }
+        }
+
+        // friends: refresh every 45 s, tell friends you're online / playing
+        if st.account.is_some() {
+            let now = get_time();
+            if now - app.last_social > 45.0 {
+                app.last_social = now;
+                start_social(shared.clone(), st.account.clone(), None, String::new());
+            }
+            if now - app.last_presence > 480.0 || st.running != app.was_running {
+                app.last_presence = now;
+                app.was_running = st.running;
+                let (status, detail) = if st.running {
+                    ("playing", st.instance().map(|i| format!("Minecraft {}", i.version)).unwrap_or_default())
+                } else {
+                    ("online", String::new())
+                };
+                start_presence(shared.clone(), st.account.clone(), status, detail);
             }
         }
 
@@ -3107,6 +3695,13 @@ async fn main() {
             app.draw_world_picker(&st);
         }
 
+        // sidebar tooltip
+        if let Some((label, tx, ty)) = app.tooltip.take() {
+            let tw = app.tw(&label, 14.0, true) + 20.0;
+            card(tx, ty - 15.0, tw, 30.0, 8.0, Color::new(0.17, 0.12, 0.27, 0.97));
+            app.text(&label, tx + 10.0, ty + 5.0, 14.0, TEXT, true);
+        }
+
         // F3: small debug readout (mouse position, window size, display scaling)
         if is_key_pressed(KeyCode::F3) {
             app.debug = !app.debug;
@@ -3131,6 +3726,10 @@ async fn main() {
             }
         }
 
+        // while Minecraft runs, the launcher draws slowly so the game gets the CPU and GPU
+        if st.running {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
         next_frame().await;
     }
 }
