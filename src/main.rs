@@ -63,7 +63,7 @@ struct ChangelogEntry {
 const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
         version: "v0.7.0",
-        date: "Nov 29, 2026",
+        date: "Oct 14, 2026",
         title: "Beta 7.0: skins, capes and 28 new in-game things",
         items: &[
             "New Skins page: upload a skin, switch classic / slim arms or reset it",
@@ -75,7 +75,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
     },
     ChangelogEntry {
         version: "v0.6.0",
-        date: "Nov 20, 2026",
+        date: "Oct 5, 2026",
         title: "In-game HUD",
         items: &[
             "Your own OverDrive menu in-game: press Right Shift",
@@ -87,7 +87,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
     },
     ChangelogEntry {
         version: "v0.5.0",
-        date: "Nov 15, 2026",
+        date: "Sep 30, 2026",
         title: "The OverDrive Shop",
         items: &[
             "Buy coins and Supporter (paid securely through Tebex)",
@@ -97,7 +97,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
     },
     ChangelogEntry {
         version: "v0.4.0",
-        date: "Nov 7, 2026",
+        date: "Sep 22, 2026",
         title: "Instances and more content",
         items: &[
             "Create instances with their own name, picture, version and loader",
@@ -109,7 +109,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
     },
     ChangelogEntry {
         version: "v0.3.0",
-        date: "Nov 2, 2026",
+        date: "Sep 17, 2026",
         title: "Smoother launcher",
         items: &[
             "Soft click sound on every button",
@@ -120,7 +120,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
     },
     ChangelogEntry {
         version: "v0.2.0",
-        date: "Sep 21, 2026",
+        date: "Aug 6, 2026",
         title: "Purple makeover",
         items: &[
             "New purple theme with the OverDrive logo",
@@ -133,7 +133,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
     },
     ChangelogEntry {
         version: "v0.1.0",
-        date: "Sep 18, 2026",
+        date: "Aug 3, 2026",
         title: "First release",
         items: &[
             "Log in with your Microsoft account",
@@ -2481,7 +2481,7 @@ impl App {
         let mut cy = y + 40.0;
         self.text("Change skin", rx + 22.0, cy, 22.0, TEXT, true);
         cy += 20.0;
-        self.text("Use a 64x64 PNG skin. It shows in Minecraft the next time you join a world or server.", rx + 22.0, cy + 4.0, 13.0, MUTED, false);
+        self.text("Use a 64x64 PNG skin, or make one in the Skin editor, download it, then Upload skin. It shows next time you join a world.", rx + 22.0, cy + 4.0, 13.0, MUTED, false);
         cy += 22.0;
 
         let ok = !busy && !st.running;
@@ -2511,6 +2511,9 @@ impl App {
                     Ok(true)
                 });
             }
+        }
+        if self.button("Skin editor", Rect::new(sx + 232.0 + 130.0 + 12.0, cy, 140.0, 42.0), Btn::Secondary, true) {
+            open_url("https://www.minecraftskins.com/skin-editor/");
         }
         if self.button("Reset skin", Rect::new(sx + 232.0, cy, 130.0, 42.0), Btn::Secondary, ok) {
             skin_job(self.shared.clone(), Some(account.clone()), "Resetting your skin...", "Skin reset to the default.", |agent, acc| {

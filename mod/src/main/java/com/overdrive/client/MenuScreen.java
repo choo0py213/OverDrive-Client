@@ -1,134 +1,192 @@
 package com.overdrive.client;
 
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
-/** The OverDrive menu (Right Shift): tabs, pages of tiles to turn things on/off, and the layout editor. */
+/**
+ * The OverDrive menu (Right Shift).
+ * Left: categories with how many are on. Top: search. Middle: icon tiles with switches.
+ */
 public class MenuScreen extends Screen {
-	private static final String[] TABS = {"All", HudModule.HUD, HudModule.PLAYER, HudModule.WORLD, HudModule.FEATURES};
-	private static final int COLS = 4;
-	private static final int ROWS = 3;
-	private static final int TILE_W = 100;
-	private static final int TILE_H = 46;
-	private static final int GAP = 6;
+	private static final String ALL = "All";
+	private static final String[] TABS = {ALL, HudModule.HUD, HudModule.PLAYER, HudModule.WORLD, HudModule.FEATURES};
+	private static final int COLS = 3, ROWS = 3, PER_PAGE = COLS * ROWS;
+	private static final int TILE_W = 102, TILE_H = 46, GAP = 5;
+	private static final int PW = 430, PH = 214;
 
 	// remembered while the game is open
-	private static String tab = "All";
+	private static String tab = ALL;
 	private static int page = 0;
+	private static String query = "";
 
-	private int px, py, pw, ph, pages, shown;
+	private final List<MenuWidgets.Tile> tiles = new ArrayList<>();
+	private ODButton prev, next;
+	private EditBox search;
+	private int px, py, pages, shown;
+	private long openedAt;
 
 	public MenuScreen() {
 		super(Component.literal("OverDrive"));
 	}
 
-	private List<HudModule> inTab() {
+	private List<HudModule> filtered() {
+		String q = query.trim().toLowerCase(Locale.ROOT);
 		List<HudModule> out = new ArrayList<>();
 		for (HudModule m : Modules.ALL) {
-			if (tab.equals("All") || m.category.equals(tab)) out.add(m);
+			if (!tab.equals(ALL) && !m.category.equals(tab)) continue;
+			if (!q.isEmpty() && !m.name.toLowerCase(Locale.ROOT).contains(q) && !m.description.toLowerCase(Locale.ROOT).contains(q)) continue;
+			out.add(m);
 		}
 		return out;
 	}
 
-	@Override
-	protected void init() {
-		List<HudModule> list = inTab();
+	private int onIn(String category) {
+		int n = 0;
+		for (HudModule m : Modules.ALL) {
+			if ((category.equals(ALL) || m.category.equals(category)) && m.enabled()) n++;
+		}
+		return n;
+	}
+
+	/** Puts the right things on the tiles for the current tab, search and page. */
+	private void refresh() {
+		List<HudModule> list = filtered();
 		shown = list.size();
-		int per = COLS * ROWS;
-		pages = Math.max(1, (list.size() + per - 1) / per);
+		pages = Math.max(1, (list.size() + PER_PAGE - 1) / PER_PAGE);
 		page = Math.max(0, Math.min(page, pages - 1));
-
-		pw = COLS * TILE_W + (COLS - 1) * GAP + 28;
-		ph = 58 + ROWS * TILE_H + (ROWS - 1) * GAP + 12 + 22 + 12;
-		px = (this.width - pw) / 2;
-		py = Math.max(2, (this.height - ph) / 2);
-
-		// tabs
-		int tx = px + 14;
-		for (String t : TABS) {
-			int w = this.font.width(t) + 16;
-			final String name = t;
-			addRenderableWidget(new ODButton(tx, py + 30, w, 18, t, null, null, t.equals(tab), b -> {
-				tab = name;
-				page = 0;
-				this.rebuildWidgets();
-			}));
-			tx += w + 4;
+		for (int i = 0; i < tiles.size(); i++) {
+			int idx = page * PER_PAGE + i;
+			tiles.get(i).set(idx < list.size() ? list.get(idx) : null);
 		}
-
-		// tiles for this page
-		for (int i = 0; i < per; i++) {
-			int idx = page * per + i;
-			if (idx >= list.size()) break;
-			HudModule m = list.get(idx);
-			int x = px + 14 + (i % COLS) * (TILE_W + GAP);
-			int y = py + 58 + (i / COLS) * (TILE_H + GAP);
-			addRenderableWidget(new ODButton(x, y, TILE_W, TILE_H, m.name, m.description, m::enabled, false, b -> {
-				Config.ModuleState s = Config.get(m);
-				s.enabled = !s.enabled;
-				Config.save();
-			}));
-		}
-
-		// bottom row
-		int by = py + ph - 12 - 22;
-		addRenderableWidget(new ODButton(px + 14, by, 104, 22, "Edit HUD layout", null, null, true,
-				b -> this.minecraft.setScreen(new EditHudScreen(this))));
-		addRenderableWidget(new ODButton(px + 14 + 110, by, 64, 22, "Reset all", null, null, false, b -> {
-			for (HudModule m : Modules.ALL) Config.reset(m);
-			Config.save();
-		}));
-		int doneX = px + pw - 14 - 60;
-		addRenderableWidget(new ODButton(doneX, by, 60, 22, "Done", null, null, false, b -> this.onClose()));
-		if (pages > 1) {
-			int nx = doneX - 10 - 22;
-			int bx = nx - 62 - 22;
-			addRenderableWidget(new ODButton(bx, by, 22, 22, "<", null, null, false, b -> {
-				page = (page + pages - 1) % pages;
-				this.rebuildWidgets();
-			}));
-			addRenderableWidget(new ODButton(nx, by, 22, 22, ">", null, null, false, b -> {
-				page = (page + 1) % pages;
-				this.rebuildWidgets();
-			}));
+		if (prev != null) {
+			prev.visible = next.visible = pages > 1;
 		}
 	}
 
 	@Override
+	protected void init() {
+		if (openedAt == 0) openedAt = System.currentTimeMillis();
+		px = (this.width - PW) / 2;
+		py = Math.max(2, (this.height - PH) / 2);
+		tiles.clear();
+
+		// search (top right)
+		search = new EditBox(this.font, px + PW - 34 - 112, py + 10, 112, 10, Component.literal("Search"));
+		search.setBordered(false);
+		search.setMaxLength(32);
+		search.setHint(Component.literal("Search..."));
+		search.setValue(query);
+		search.setResponder(s -> {
+			query = s;
+			page = 0;
+			refresh();
+		});
+		addRenderableWidget(search);
+
+		// close
+		addRenderableWidget(new ODButton(px + PW - 26, py + 6, 16, 16, "x", null, null, false, b -> this.onClose()));
+
+		// sidebar tabs
+		int ty = py + 34;
+		for (String t : TABS) {
+			final String name = t;
+			addRenderableWidget(new MenuWidgets.Tab(px + 8, ty, 88, 22, t, () -> tab, () -> onIn(name), b -> {
+				tab = name;
+				page = 0;
+				refresh();
+			}));
+			ty += 25;
+		}
+
+		// sidebar buttons
+		addRenderableWidget(new ODButton(px + 8, py + PH - 8 - 20 - 24, 88, 20, "Edit HUD layout", null, null, true,
+				b -> this.minecraft.setScreen(new EditHudScreen(this))));
+		addRenderableWidget(new ODButton(px + 8, py + PH - 8 - 20, 88, 20, "Reset all", null, null, false, b -> {
+			for (HudModule m : Modules.ALL) Config.reset(m);
+			Config.save();
+		}));
+
+		// tiles
+		int gx = px + 104, gy = py + 34;
+		for (int i = 0; i < PER_PAGE; i++) {
+			MenuWidgets.Tile tile = new MenuWidgets.Tile(gx + (i % COLS) * (TILE_W + GAP), gy + (i / COLS) * (TILE_H + GAP), TILE_W, TILE_H);
+			tiles.add(tile);
+			addRenderableWidget(tile);
+		}
+
+		// pages
+		int barY = gy + ROWS * (TILE_H + GAP) + 3;
+		int mid = gx + (COLS * TILE_W + (COLS - 1) * GAP) / 2;
+		prev = addRenderableWidget(new ODButton(mid - 48, barY, 16, 16, "<", null, null, false, b -> {
+			page = (page + pages - 1) % pages;
+			refresh();
+		}));
+		next = addRenderableWidget(new ODButton(mid + 32, barY, 16, 16, ">", null, null, false, b -> {
+			page = (page + 1) % pages;
+			refresh();
+		}));
+
+		refresh();
+	}
+
+	@Override
+	public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+		if (pages > 1 && scrollY != 0) {
+			page = scrollY < 0 ? (page + 1) % pages : (page + pages - 1) % pages;
+			refresh();
+			return true;
+		}
+		return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+	}
+
+	@Override
 	public void renderBackground(GuiGraphics g, int mouseX, int mouseY, float delta) {
-		g.fillGradient(0, 0, this.width, this.height, 0xA00A0612, 0xC0140A22);
+		float t = Math.min(1f, (System.currentTimeMillis() - openedAt) / 180f);
+		int a1 = (int) (0xA0 * t), a2 = (int) (0xC8 * t);
+		g.fillGradient(0, 0, this.width, this.height, (a1 << 24) | 0x0A0612, (a2 << 24) | 0x140A22);
 	}
 
 	@Override
 	public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
 		// panel
-		Theme.box(g, px, py, pw, ph, Theme.PANEL);
-		g.fillGradient(px + 1, py, px + pw - 1, py + 3, Theme.PINK, Theme.PURPLE);
-		Theme.outline(g, px, py, pw, ph, 0x66B35CF2);
+		Theme.box(g, px, py, PW, PH, Theme.PANEL);
+		g.fillGradient(px + 1, py, px + PW - 1, py + 2, Theme.PINK, Theme.PURPLE);
+		Theme.outline(g, px, py, PW, PH, 0x66B35CF2);
 
-		// title
-		g.drawString(this.font, "OVERDRIVE", px + 14, py + 12, Theme.PINK, true);
-		int tw = this.font.width("OVERDRIVE ");
-		g.drawString(this.font, "CLIENT", px + 14 + tw, py + 12, Theme.TEXT, true);
-		int on = 0;
-		for (HudModule m : Modules.ALL) if (m.enabled()) on++;
-		String count = on + " of " + Modules.ALL.size() + " on";
-		g.drawString(this.font, count, px + 14 + tw + this.font.width("CLIENT") + 10, py + 12, Theme.MUTED, false);
-		String hint = "Esc to close";
-		g.drawString(this.font, hint, px + pw - 14 - this.font.width(hint), py + 12, Theme.MUTED, false);
+		// header: logo + title + count
+		Icons.draw(g, "gauge", px + 10, py + 7, 2, Theme.PINK, 0xFFFFFFFF);
+		g.drawString(this.font, "OVERDRIVE", px + 32, py + 8, Theme.PINK, true);
+		g.drawString(this.font, "CLIENT", px + 32 + this.font.width("OVERDRIVE "), py + 8, Theme.TEXT, true);
+		g.drawString(this.font, onIn(ALL) + " of " + Modules.ALL.size() + " on", px + 32, py + 18, Theme.MUTED, false);
 
+		// search box
+		int sx = px + PW - 34 - 112 - 18, sy = py + 6;
+		Theme.box(g, sx, sy, 112 + 22, 16, search.isFocused() ? 0xFF3A2858 : Theme.PANEL2);
+		if (search.isFocused()) Theme.outline(g, sx, sy, 112 + 22, 16, 0x99F07CD8);
+		Icons.draw(g, "search", sx + 5, sy + 4, 1, Theme.MUTED, Theme.MUTED);
+
+		// dividers
+		g.fill(px + 8, py + 28, px + PW - 8, py + 29, 0x33B35CF2);
+		g.fill(px + 99, py + 34, px + 100, py + PH - 8, 0x22B35CF2);
+
+		// page label / empty search
+		int gx = px + 104, gy = py + 34;
+		int barY = gy + ROWS * (TILE_H + GAP) + 3;
+		int mid = gx + (COLS * TILE_W + (COLS - 1) * GAP) / 2;
+		if (pages > 1) {
+			g.drawCenteredString(this.font, (page + 1) + " / " + pages, mid, barY + 4, Theme.TEXT);
+		}
 		if (shown == 0) {
-			g.drawCenteredString(this.font, "Nothing here yet", px + pw / 2, py + 100, Theme.MUTED);
+			g.drawCenteredString(this.font, "Nothing matches \"" + query + "\"", mid, gy + 60, Theme.MUTED);
 		}
 		if (pages > 1) {
-			int doneX = px + pw - 14 - 60;
-			int nx = doneX - 10 - 22;
-			String label = (page + 1) + " / " + pages;
-			g.drawCenteredString(this.font, label, nx - 31, py + ph - 12 - 22 + 7, Theme.TEXT);
+			g.drawString(this.font, "Scroll for more", px + PW - 10 - this.font.width("Scroll for more"), barY + 4, 0xFF6E5A8F, false);
 		}
 
 		super.render(g, mouseX, mouseY, delta);
