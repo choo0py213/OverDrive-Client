@@ -5,17 +5,22 @@ import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.gui.screens.DeathScreen;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 
 import java.time.LocalDate;
@@ -53,8 +58,26 @@ public final class Modules {
 	}
 
 	// ---------- speed (worked out every tick) ----------
-	private static double lastX, lastZ, speed;
+	private static double lastX, lastY, lastZ, speed, vspeed;
 	private static boolean haveLast;
+
+	// ---------- reach + combo (from hits you land) ----------
+	private static double lastReach = -1;
+	private static long lastHitAt;
+	private static int combo;
+	private static int lastHurtTime;
+
+	/** Called when you hit something. */
+	public static void onAttack(Minecraft mc, Player pl, Entity target) {
+		long now = System.currentTimeMillis();
+		if (mc.hitResult instanceof EntityHitResult ehr && ehr.getEntity() == target) {
+			lastReach = ehr.getLocation().distanceTo(pl.getEyePosition());
+		} else {
+			lastReach = pl.distanceTo(target);
+		}
+		combo = now - lastHitAt < 2000 ? combo + 1 : 1;
+		lastHitAt = now;
+	}
 
 	/** Runs every game tick. */
 	public static void tick(Minecraft mc) {
@@ -66,10 +89,16 @@ public final class Modules {
 				double dx = pl.getX() - lastX, dz = pl.getZ() - lastZ;
 				double now = Math.sqrt(dx * dx + dz * dz) * 20.0;
 				speed = speed * 0.6 + now * 0.4;
+				vspeed = vspeed * 0.5 + (pl.getY() - lastY) * 20.0 * 0.5;
 			}
 			lastX = pl.getX();
+			lastY = pl.getY();
 			lastZ = pl.getZ();
 			haveLast = true;
+			// getting hit ends your combo
+			if (pl.hurtTime > lastHurtTime) combo = 0;
+			lastHurtTime = pl.hurtTime;
+			if (System.currentTimeMillis() - lastHitAt > 3000) combo = 0;
 		}
 		for (HudModule m : ALL) {
 			m.tick(mc, m.enabled());
@@ -92,7 +121,7 @@ public final class Modules {
 		String get(Minecraft mc, Player pl);
 	}
 
-	static final class TextModule extends HudModule {
+	static class TextModule extends HudModule {
 		private final String label;
 		private final Value value;
 		private final String example;
@@ -146,6 +175,16 @@ public final class Modules {
 		TextModule m = new TextModule(id, name, description, category, label, example, value);
 		ALL.add(m);
 		return m;
+	}
+
+	private static int countWhere(Player pl, java.util.function.Predicate<ItemStack> test) {
+		int n = 0;
+		var inv = pl.getInventory();
+		for (int i = 0; i < inv.getContainerSize(); i++) {
+			ItemStack s = inv.getItem(i);
+			if (!s.isEmpty() && test.test(s)) n += s.getCount();
+		}
+		return n;
 	}
 
 	private static String title(String s) {
@@ -270,13 +309,73 @@ public final class Modules {
 					return "-";
 				});
 
-		// ===== 4 new features =====
+		// ===== 21 more HUD parts =====
+		text("absorption", "Absorption", "Extra golden hearts", HudModule.PLAYER, "GOLD HP", "4.0",
+				(mc, pl) -> String.format("%.1f", pl.getAbsorptionAmount()));
+		text("air", "Air", "Breath left underwater", HudModule.PLAYER, "AIR", "300 / 300",
+				(mc, pl) -> pl.getAirSupply() + " / " + pl.getMaxAirSupply());
+		text("fall", "Fall distance", "How far you've fallen", HudModule.PLAYER, "FALL", "0.0",
+				(mc, pl) -> String.format("%.1f", (double) pl.fallDistance));
+		text("vspeed", "Vertical speed", "How fast you go up or down", HudModule.PLAYER, "V-SPEED", "0.0 b/s",
+				(mc, pl) -> String.format("%.1f b/s", vspeed));
+		text("offhand", "Offhand", "What's in your offhand", HudModule.PLAYER, "OFFHAND", "Shield",
+				(mc, pl) -> {
+					ItemStack s = pl.getOffhandItem();
+					return s.isEmpty() ? "-" : s.getHoverName().getString() + (s.getCount() > 1 ? " x" + s.getCount() : "");
+				});
+		text("held_durability", "Held durability", "Uses left on your held item", HudModule.PLAYER, "DURABILITY", "1561",
+				(mc, pl) -> {
+					ItemStack s = pl.getMainHandItem();
+					return s.isDamageableItem() ? (s.getMaxDamage() - s.getDamageValue()) + " / " + s.getMaxDamage() : "-";
+				});
+		text("pearls", "Ender pearls", "Pearls in your inventory", HudModule.PLAYER, "PEARLS", "16",
+				(mc, pl) -> String.valueOf(pl.getInventory().countItem(Items.ENDER_PEARL)));
+		text("gapples", "Golden apples", "Golden apples you have", HudModule.PLAYER, "GAPPLES", "8",
+				(mc, pl) -> String.valueOf(pl.getInventory().countItem(Items.GOLDEN_APPLE) + pl.getInventory().countItem(Items.ENCHANTED_GOLDEN_APPLE)));
+		text("fireworks", "Fireworks", "Rockets for your elytra", HudModule.PLAYER, "ROCKETS", "64",
+				(mc, pl) -> String.valueOf(pl.getInventory().countItem(Items.FIREWORK_ROCKET)));
+		text("blocks", "Block count", "Blocks you can place", HudModule.PLAYER, "BLOCKS", "128",
+				(mc, pl) -> String.valueOf(countWhere(pl, s -> s.getItem() instanceof BlockItem)));
+		text("food_count", "Food count", "Food in your inventory", HudModule.PLAYER, "FOOD ITEMS", "32",
+				(mc, pl) -> String.valueOf(countWhere(pl, s -> s.has(DataComponents.FOOD))));
+		text("target_health", "Target health", "Health of the mob you look at", HudModule.PLAYER, "TARGET HP", "20 / 20",
+				(mc, pl) -> mc.crosshairPickEntity instanceof LivingEntity le
+						? String.format("%.0f / %.0f", le.getHealth(), le.getMaxHealth()) : "-");
+		text("reach", "Reach", "How far away your last hit landed", HudModule.PLAYER, "REACH", "3.00",
+				(mc, pl) -> lastReach < 0 ? "-" : String.format("%.2f", lastReach));
+		text("combo", "Combo", "Hits in a row without getting hit", HudModule.PLAYER, "COMBO", "0",
+				(mc, pl) -> String.valueOf(combo));
+		text("difficulty", "Difficulty", "Peaceful, Easy, Normal or Hard", HudModule.WORLD, "DIFFICULTY", "Normal",
+				(mc, pl) -> mc.level.getDifficulty().getDisplayName().getString());
+		text("gamemode", "Game mode", "Survival, Creative...", HudModule.WORLD, "MODE", "Survival",
+				(mc, pl) -> mc.gameMode == null ? "-" : title(mc.gameMode.getPlayerMode().getName()));
+		text("dimension", "Dimension", "Overworld, Nether or End", HudModule.WORLD, "DIM", "Overworld",
+				(mc, pl) -> mc.level.dimension() == Level.NETHER ? "Nether"
+						: mc.level.dimension() == Level.END ? "The End"
+						: mc.level.dimension() == Level.OVERWORLD ? "Overworld" : "Other");
+		text("chunks", "Loaded chunks", "Chunks loaded around you", HudModule.WORLD, "CHUNKS", "441",
+				(mc, pl) -> String.valueOf(mc.level.getChunkSource().getLoadedChunksCount()));
+		text("brand", "Server software", "What the server runs on", HudModule.WORLD, "BRAND", "vanilla",
+				(mc, pl) -> {
+					if (mc.getConnection() == null) return "-";
+					String b = mc.getConnection().serverBrand();
+					return b == null ? "-" : b;
+				});
+		text("frametime", "Frame time", "Milliseconds per frame", HudModule.HUD, "FRAME", "6.9 ms",
+				(mc, pl) -> String.format("%.1f ms", 1000.0 / Math.max(1, mc.getFps())));
+		ALL.add(new Stopwatch());
+
+		// ===== features =====
 		ALL.add(new Zoom());
 		ALL.add(new ToggleSprint());
 		FULLBRIGHT = new Fullbright();
 		ALL.add(FULLBRIGHT);
 		CROSSHAIR = new HudModule.Feature("crosshair", "Custom crosshair", "A pink OverDrive crosshair", false) {};
 		ALL.add(CROSSHAIR);
+		ALL.add(new ToggleSneak());
+		ALL.add(new NoBobbing());
+		ALL.add(new Cinematic());
+		ALL.add(new AutoRespawn());
 	}
 
 	// ---------- compass bar ----------
@@ -536,6 +635,127 @@ public final class Modules {
 				pl.removeEffect(MobEffects.NIGHT_VISION);
 				added = false;
 			}
+		}
+	}
+
+	// ---------- stopwatch (starts when you turn it on) ----------
+	static final class Stopwatch extends TextModule {
+		private long started;
+
+		Stopwatch() {
+			super("stopwatch", "Stopwatch", "Starts counting when turned on", HudModule.HUD, "TIMER", "0:00.0", (mc, pl) -> "0:00.0");
+		}
+
+		@Override
+		public void tick(Minecraft mc, boolean enabled) {
+			if (enabled && started == 0) started = System.currentTimeMillis();
+			if (!enabled) started = 0;
+		}
+
+		@Override
+		public int width(Minecraft mc) {
+			Font f = mc.font;
+			return f.width("TIMER") + 4 + f.width(value()) + 12;
+		}
+
+		private String value() {
+			long ms = started == 0 ? 0 : System.currentTimeMillis() - started;
+			long s = ms / 1000;
+			return (s / 60) + ":" + String.format("%02d.%d", s % 60, (ms / 100) % 10);
+		}
+
+		@Override
+		public void draw(GuiGraphics g, Minecraft mc, int x, int y, boolean preview) {
+			Font f = mc.font;
+			String v = value();
+			int w = f.width("TIMER") + 4 + f.width(v) + 12;
+			Theme.box(g, x, y, w, 15, Theme.BOX);
+			g.fill(x, y + 3, x + 2, y + 12, Theme.PINK);
+			g.drawString(f, "TIMER", x + 6, y + 4, Theme.PINK, true);
+			g.drawString(f, v, x + 6 + f.width("TIMER") + 4, y + 4, Theme.TEXT, true);
+		}
+	}
+
+	/** Press sneak once to keep sneaking, press again to stop. */
+	static final class ToggleSneak extends HudModule.Feature {
+		private boolean sneaking;
+
+		ToggleSneak() {
+			super("toggle_sneak", "Toggle Sneak", "Press sneak once to keep sneaking", false);
+		}
+
+		@Override
+		public void tick(Minecraft mc, boolean enabled) {
+			if (enabled && mc.player != null) {
+				while (mc.options.keyShift.consumeClick()) sneaking = !sneaking;
+				if (mc.screen == null) mc.options.keyShift.setDown(sneaking);
+			} else if (sneaking) {
+				sneaking = false;
+				mc.options.keyShift.setDown(false);
+			}
+		}
+	}
+
+	/** Turns off the camera bobbing when you walk. */
+	static final class NoBobbing extends HudModule.Feature {
+		private boolean applied;
+		private boolean saved;
+
+		NoBobbing() {
+			super("no_bobbing", "No view bobbing", "Stops the camera bouncing as you walk", false);
+		}
+
+		@Override
+		public void tick(Minecraft mc, boolean enabled) {
+			if (enabled && !applied) {
+				saved = mc.options.bobView().get();
+				mc.options.bobView().set(false);
+				applied = true;
+			} else if (!enabled && applied) {
+				mc.options.bobView().set(saved);
+				applied = false;
+			}
+		}
+	}
+
+	/** Smooth, slow camera movement, great for recording. */
+	static final class Cinematic extends HudModule.Feature {
+		private boolean applied;
+		private boolean saved;
+
+		Cinematic() {
+			super("cinematic", "Cinematic camera", "Smooth camera, great for videos", false);
+		}
+
+		@Override
+		public void tick(Minecraft mc, boolean enabled) {
+			if (enabled && !applied) {
+				saved = mc.options.smoothCamera;
+				mc.options.smoothCamera = true;
+				applied = true;
+			} else if (!enabled && applied) {
+				mc.options.smoothCamera = saved;
+				applied = false;
+			}
+		}
+	}
+
+	/** Respawns right away when you die. */
+	static final class AutoRespawn extends HudModule.Feature {
+		private long lastTry;
+
+		AutoRespawn() {
+			super("auto_respawn", "Auto respawn", "Skip the death screen", false);
+		}
+
+		@Override
+		public void tick(Minecraft mc, boolean enabled) {
+			if (!enabled || mc.player == null || !(mc.screen instanceof DeathScreen)) return;
+			long now = System.currentTimeMillis();
+			if (now - lastTry < 1500) return;
+			lastTry = now;
+			mc.player.respawn();
+			mc.setScreen(null);
 		}
 	}
 }

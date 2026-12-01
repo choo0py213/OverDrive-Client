@@ -6,7 +6,7 @@ A fast Minecraft: Java Edition launcher written in Rust, with its own in-game me
 
 - Microsoft login, any Minecraft version, Fabric
 - Automatic FPS boost (Sodium, Lithium, FerriteCore, Entity Culling and more)
-- OverDrive in-game menu: press **Right Shift**. 39 HUD parts and features (FPS, CPS, keystrokes, armour, potions, compass, zoom, toggle sprint, fullbright...). Minecraft 1.21.11
+- OverDrive in-game menu: press **Right Shift**. 64 HUD parts and features (FPS, CPS, keystrokes, armour, potions, compass, zoom, toggle sprint, fullbright...). Minecraft 1.21.11
 - Mods, shaders, texture packs and data packs from Modrinth
 - Instances, skins and capes
 

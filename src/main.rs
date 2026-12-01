@@ -74,9 +74,9 @@ const CHANGELOG: &[ChangelogEntry] = &[
             "Zoom (hold C), Toggle Sprint, Fullbright and a custom crosshair",
             "New in-game menu look: icons, search, categories and switches",
             "Skin editor button on the Skins page",
-            "New look: Home with Party Up and your friends list",
+            "New look: Home with your instance and friends list",
             "Friends: add by Minecraft name, see who's online or playing",
-            "Party Up: invite friends and see everyone's skin together",
+            "25 more things in the in-game menu: reach, combo, pearls and more",
             "Instance page with Play, settings and everything installed",
             "Skins page keeps all your skins: click one to wear it",
             "Max FPS mode: 12 speed mods, fast settings and tuned Java",
@@ -202,7 +202,7 @@ struct State {
     picked_image: Option<PathBuf>,
     pending_datapack: Option<PendingPack>,
 
-    // friends + Party Up
+    // friends
     social: Option<social::Social>,
     social_status: String,
     social_error: bool,
@@ -814,9 +814,9 @@ fn load_skin_library(shared: &Shared) {
     });
 }
 
-// ===== friends + Party Up jobs =====
+// ===== friends jobs =====
 
-/// Loads skin pictures for these players (Party Up figures and friend faces).
+/// Loads skin pictures for these players (for friend faces).
 fn request_skins(shared: &Shared, uuids: Vec<String>) {
     let mut todo = Vec::new();
     update(shared, |s| {
@@ -1898,17 +1898,16 @@ impl App {
         }
     }
 
-    // ----- home: instance + Party Up on the left, friends on the right (scroll for news) -----
+    // ----- home: instance + news on the left, friends on the right -----
 
     fn draw_home(&mut self, st: &State, x: f32, top: f32, w: f32, h: f32) {
         let fw = if w > 1100.0 { 310.0 } else { 260.0 };
         let mw = w - fw - GAP;
 
         let inst_h = 190.0;
-        let party_h = (h - inst_h - GAP).max(340.0);
         let news_h: f32 = CHANGELOG.iter().map(|e| news_card_height(e) + 14.0).sum();
         let credits_h = 168.0;
-        let total_h = inst_h + GAP + party_h + 66.0 + news_h + 52.0 + credits_h + 8.0;
+        let total_h = inst_h + 16.0 + news_h + 52.0 + credits_h + 8.0;
         let max_scroll = (total_h - h).max(0.0);
 
         // smooth scrolling: mouse wheel over the left side, Page Up / Page Down / Home / End
@@ -1940,16 +1939,9 @@ impl App {
         let y = top - self.home_scroll;
 
         self.draw_instance_card(st, x, y, mw, inst_h);
-        self.draw_party(st, x, y + inst_h + GAP, mw, party_h);
-
-        let after = y + inst_h + GAP + party_h;
-        if max_scroll > 0.0 && self.home_scroll < 4.0 {
-            let pulse = ((get_time() * 3.0).sin() as f32 * 3.0).round();
-            self.text_center("Scroll for news & credits", x + mw / 2.0, after + 30.0 + pulse, 13.0, MUTED, false);
-        }
 
         // ----- launcher news -----
-        let mut sy = after + 52.0;
+        let mut sy = y + inst_h + 16.0;
         self.text("Launcher news", x + 4.0, sy + 6.0, 22.0, TEXT, true);
         let nw = self.tw("Launcher news", 22.0, true);
         self.text("What's new in OverDrive Client", x + 14.0 + nw, sy + 5.0, 13.0, MUTED, false);
@@ -2053,144 +2045,11 @@ impl App {
         }
     }
 
-    fn draw_party(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
-        card(x, y, w, h, 14.0, PANEL);
-        self.text("Party Up", x + 24.0, y + 42.0, 24.0, TEXT, true);
-        let Some(account) = st.account.clone() else {
-            self.text("Log in with Microsoft to party up with friends.", x + 24.0, y + 74.0, 15.0, MUTED, false);
-            return;
-        };
-        let soc = st.social.clone().unwrap_or_default();
-        let party = soc.party.clone();
-        let leader = party.as_ref().map(|p| p.leader == account.uuid).unwrap_or(true);
-        let sub = match &party {
-            Some(p) => format!("{} of 8 in your party{}", p.members.len(), if leader { "  -  you're the leader" } else { "" }),
-            None => "Invite friends from your list to party up".to_string(),
-        };
-        let tw = self.tw("Party Up", 24.0, true);
-        let sub = self.fit(&sub, 14.0, w - tw - 230.0, false);
-        self.text(&sub, x + 38.0 + tw, y + 41.0, 14.0, MUTED, false);
-        if party.is_some() && self.button("Leave party", Rect::new(x + w - 24.0 - 140.0, y + 16.0, 140.0, 38.0), Btn::Secondary, true) {
-            start_social(self.shared.clone(), Some(account.clone()), Some(("/party/leave".into(), json!({}))), "You left the party".into());
-        }
-
-        // party invite
-        let mut area_y = y + 62.0;
-        if let Some(inv) = soc.invites.first().cloned() {
-            let r = Rect::new(x + 24.0, area_y, w - 48.0, 52.0);
-            grad_rrect(r.x, r.y, r.w, r.h, 12.0, Color::new(0.55, 0.25, 0.65, 0.55), PANEL2);
-            self.draw_head(&inv.from.uuid, r.x + 10.0, r.y + 10.0, 32.0);
-            let msg = self.fit(&format!("{} invited you to their party", inv.from.name), 15.0, r.w - 260.0, true);
-            self.text(&msg, r.x + 54.0, r.y + 32.0, 15.0, TEXT, true);
-            if self.button("Join", Rect::new(r.x + r.w - 10.0 - 76.0 - 8.0 - 96.0, r.y + 9.0, 96.0, 34.0), Btn::Primary, true) {
-                let msg = format!("You joined {}'s party", inv.from.name);
-                start_social(self.shared.clone(), Some(account.clone()), Some(("/party/accept".into(), json!({ "party": inv.party }))), msg);
-            }
-            if self.button("No", Rect::new(r.x + r.w - 10.0 - 76.0, r.y + 9.0, 76.0, 34.0), Btn::Flat, true) {
-                start_social(self.shared.clone(), Some(account.clone()), Some(("/party/decline".into(), json!({ "party": inv.party }))), String::new());
-            }
-            area_y += 64.0;
-        }
-
-        // who's in it: you in the middle, friends around you, empty spots to fill
-        let me = social::Person { uuid: account.uuid.clone(), name: account.name.clone(), status: "online".into(), detail: String::new() };
-        let members: Vec<social::Person> = match &party {
-            Some(p) => p.members.clone(),
-            None => vec![me.clone()],
-        };
-        let others: Vec<social::Person> = members.iter().filter(|m| m.uuid != me.uuid).cloned().collect();
-        let slots = members.len().max(5).min(8);
-        let center = slots / 2;
-        let mut seats: Vec<Option<social::Person>> = vec![None; slots];
-        seats[center] = Some(me.clone());
-        let mut order = Vec::new();
-        for d in 1..slots {
-            if center + d < slots {
-                order.push(center + d);
-            }
-            if d <= center {
-                order.push(center - d);
-            }
-        }
-        for (seat, person) in order.iter().zip(others.into_iter()) {
-            seats[*seat] = Some(person);
-        }
-
-        let area_h = y + h - 20.0 - area_y;
-        let name_h = 46.0;
-        let slot_w = (w - 48.0) / slots as f32;
-        let u_big = ((area_h - name_h) / 32.0).min((slot_w - 10.0) / 16.0 * 1.25).clamp(2.5, 7.5);
-        let u_small = (u_big * 0.8).min((slot_w - 16.0) / 16.0).max(2.0);
-        let ground = area_y + area_h - name_h;
-        let my_skin = st.skin_profile.as_ref().and_then(|p| p.skin_url.clone()).map(|u| format!("skin:{u}"));
-
-        for (i, seat) in seats.iter().enumerate() {
-            let cx = x + 24.0 + slot_w * (i as f32 + 0.5);
-            match seat {
-                Some(p) => {
-                    let is_me = p.uuid == me.uuid;
-                    let u = if is_me { u_big } else { u_small };
-                    let (fw, fh) = (16.0 * u, 32.0 * u);
-                    let (fx, fy) = (cx - fw / 2.0, ground - fh);
-                    draw_ellipse(cx, ground + 4.0, fw * 0.45, 6.0, 0.0, Color::new(0.0, 0.0, 0.0, 0.35));
-                    if is_me {
-                        // soft glow behind you
-                        glow(cx, fy + fh * 0.5, fh * 0.55, Color::new(ACCENT.r, ACCENT.g, ACCENT.b, 1.0), 0.18);
-                    }
-                    let key = match (is_me, &my_skin) {
-                        (true, Some(k)) if self.icons.contains_key(k) => k.clone(),
-                        _ => format!("skin:https://mc-heads.net/skin/{}", p.uuid),
-                    };
-                    match self.icons.get(&key) {
-                        Some(tex) => App::draw_skin_figure(tex, is_me && st.skin_profile.as_ref().map(|s| s.slim).unwrap_or(false), fx, fy, u),
-                        None => {
-                            rrect(fx + 4.0 * u, fy, 8.0 * u, 8.0 * u, 4.0, PANEL3);
-                            rrect(fx, fy + 8.0 * u, fw, 24.0 * u, 6.0, PANEL2);
-                            request_skins(&self.shared, vec![p.uuid.clone()]);
-                        }
-                    }
-                    let name = self.fit(&p.name, 15.0, slot_w - 8.0, true);
-                    self.text_center(&name, cx, ground + 26.0, 15.0, TEXT, true);
-                    let (label, color) = if is_me {
-                        ("You".to_string(), PINK)
-                    } else if party.as_ref().map(|pt| pt.leader == p.uuid).unwrap_or(false) {
-                        ("Leader".to_string(), PINK)
-                    } else {
-                        status_label(p)
-                    };
-                    let label = self.fit(&label, 12.0, slot_w - 8.0, false);
-                    self.text_center(&label, cx, ground + 43.0, 12.0, color, false);
-                    // the leader can kick people
-                    let fr = Rect::new(fx, fy, fw, fh);
-                    if !is_me && leader && party.is_some() && self.hovered(fr) {
-                        let kr = Rect::new(cx - 32.0, fy - 34.0, 64.0, 28.0);
-                        if self.button("Kick", kr, Btn::Flat, true) {
-                            let msg = format!("{} left the party", p.name);
-                            start_social(self.shared.clone(), Some(account.clone()), Some(("/party/kick".into(), json!({ "uuid": p.uuid }))), msg);
-                        }
-                    }
-                }
-                None => {
-                    // empty spot
-                    let u = u_small;
-                    let (fw, fh) = (16.0 * u, 32.0 * u);
-                    let (fx, fy) = (cx - fw / 2.0, ground - fh);
-                    let c = Color::new(0.75, 0.6, 0.95, 0.18);
-                    rrect(fx + 4.0 * u, fy, 8.0 * u, 8.0 * u, 6.0, c);
-                    rrect(fx, fy + 8.0 * u, fw, 12.0 * u, 6.0, c);
-                    rrect(fx + 4.0 * u, fy + 20.0 * u, 8.0 * u, 12.0 * u, 6.0, c);
-                    self.text_center("+", cx, fy + fh * 0.55, 28.0, Color::new(0.9, 0.8, 1.0, 0.5), true);
-                    self.text_center("Invite a friend", cx, ground + 26.0, 13.0, MUTED, false);
-                }
-            }
-        }
-    }
-
     fn draw_friends(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
         card(x, y, w, h, 14.0, PANEL);
         self.text("Friends", x + 18.0, y + 36.0, 20.0, TEXT, true);
         let Some(account) = st.account.clone() else {
-            let lines = self.wrap("Log in with Microsoft to add friends and party up.", 14.0, w - 36.0, false);
+            let lines = self.wrap("Log in with Microsoft to add friends.", 14.0, w - 36.0, false);
             for (i, l) in lines.iter().enumerate() {
                 self.text(l, x + 18.0, y + 70.0 + i as f32 * 20.0, 14.0, MUTED, false);
             }
@@ -2276,8 +2135,6 @@ impl App {
             }
         }
 
-        let in_my_party = |uuid: &str| soc.party.as_ref().map(|p| p.members.iter().any(|m| m.uuid == uuid)).unwrap_or(false);
-        let can_invite = soc.party.as_ref().map(|p| p.leader == account.uuid && p.members.len() < 8).unwrap_or(true);
 
         for (i, row) in rows.iter().enumerate().skip(self.friends_scroll).take(visible) {
             let ry = list_top + (i - self.friends_scroll) as f32 * row_h;
@@ -2313,7 +2170,7 @@ impl App {
                     };
                     draw_circle(r.x + 39.0, r.y + 37.0, 6.0, PANEL);
                     draw_circle(r.x + 39.0, r.y + 37.0, 4.0, dot);
-                    let buttons_w = if hover { 96.0 } else { 0.0 };
+                    let buttons_w = if hover { 40.0 } else { 0.0 };
                     let n = self.fit(&p.name, 14.0, r.w - 60.0 - buttons_w, true);
                     self.text(&n, r.x + 52.0, r.y + 21.0, 14.0, if p.online() { TEXT } else { MUTED }, true);
                     let (label, color) = status_label(p);
@@ -2328,13 +2185,6 @@ impl App {
                                 self.remove_armed = None;
                             }
                         } else {
-                            if !in_my_party(&p.uuid)
-                                && can_invite
-                                && self.button("Party", Rect::new(r.x + r.w - 96.0, r.y + 9.0, 58.0, 28.0), Btn::Primary, true)
-                            {
-                                let msg = format!("Invited {} to your party", p.name);
-                                start_social(self.shared.clone(), Some(account.clone()), Some(("/party/invite".into(), json!({ "uuid": p.uuid }))), msg);
-                            }
                             if self.button("x", Rect::new(r.x + r.w - 34.0, r.y + 9.0, 28.0, 28.0), Btn::Flat, true) {
                                 self.remove_armed = Some(p.uuid.clone());
                             }

@@ -331,6 +331,69 @@ public final class Icons {
 				"..###...",
 				".##.....",
 				"#.......");
+		add("bubble",
+				"........",
+				"..##....",
+				".#..#...",
+				".#..#.#.",
+				"..##.#.#",
+				".....#.#",
+				"..#...#.",
+				".#.#....");
+		add("fall",
+				"...##...",
+				"...##...",
+				"...##...",
+				"...##...",
+				"#..##..#",
+				".#.##.#.",
+				"..####..",
+				"...##...");
+		add("pearl",
+				"..####..",
+				".#++++#.",
+				"#++##++#",
+				"#+####+#",
+				"#+####+#",
+				"#++##++#",
+				".#++++#.",
+				"..####..");
+		add("apple",
+				"....#...",
+				"...#....",
+				".##.##..",
+				"#######.",
+				"#######.",
+				"#######.",
+				".#####..",
+				"..#.#...");
+		add("rocket",
+				"......##",
+				".....###",
+				"....###.",
+				"...+##..",
+				"..+++...",
+				".#.+....",
+				"#.#.....",
+				".#......");
+		add("skull",
+				".######.",
+				"########",
+				"#..##..#",
+				"#..##..#",
+				"########",
+				".##..##.",
+				".######.",
+				".#.##.#.");
+		add("hitbox",
+				"########",
+				"#......#",
+				"#..++..#",
+				"#.++++.#",
+				"#.++++.#",
+				"#..++..#",
+				"#......#",
+				"########");
 		add("search",
 				".####...",
 				"#....#..",
@@ -377,6 +440,23 @@ public final class Icons {
 			case "zoom" -> "zoom";
 			case "fullbright" -> "bulb";
 			case "crosshair" -> "cross";
+			case "absorption", "target_health", "auto_respawn" -> "heart";
+			case "air" -> "bubble";
+			case "fall", "vspeed" -> "fall";
+			case "offhand" -> "box";
+			case "held_durability", "reach", "combo" -> "sword";
+			case "pearls" -> "pearl";
+			case "gapples", "food_count" -> "apple";
+			case "fireworks" -> "rocket";
+			case "blocks", "chunks" -> "grid";
+			case "difficulty" -> "skull";
+			case "gamemode", "toggle_sneak" -> "person";
+			case "dimension" -> "portal";
+			case "brand" -> "server";
+			case "frametime" -> "gauge";
+			case "stopwatch" -> "clock";
+			case "no_bobbing" -> "eye";
+			case "cinematic" -> "hitbox";
 			default -> "star";
 		};
 	}
