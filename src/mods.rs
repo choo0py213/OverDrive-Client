@@ -429,7 +429,7 @@ pub fn remove(instance: &Path, item: &InstalledMod) -> Vec<InstalledMod> {
 // ===== performance pack =====
 
 /// Mods added automatically for better FPS and less lag (Modrinth names).
-pub const PERF_PACK: [&str; 13] = [
+pub const PERF_PACK: [&str; 11] = [
     "sodium",           // much faster rendering
     "lithium",          // faster game logic
     "ferrite-core",     // less memory
@@ -440,9 +440,7 @@ pub const PERF_PACK: [&str; 13] = [
     "sodium-extra",     // more FPS options for Sodium
     "moreculling",      // skips drawing hidden block faces
     "badoptimizations", // lots of small speed-ups
-    "c2me-fabric",      // faster chunk loading on all CPU cores
     "krypton",          // faster networking
-    "nvidium",          // NVIDIA RTX cards (like the 4050 / 4060): much faster terrain; turns itself off on other GPUs
 ];
 
 /// What the OverDrive in-game mod needs: Fabric API, plus AppleSkin for saturation on the
@@ -509,6 +507,7 @@ pub fn install_overdrive_mod(agent: &Agent, mc_version: &str, instance: &Path, o
     for m in &old {
         remove(instance, m);
     }
+    remove_broken(instance);
 
     if !on {
         let _ = fs::remove_file(&target);
@@ -524,9 +523,34 @@ pub fn install_overdrive_mod(agent: &Agent, mc_version: &str, instance: &Path, o
     fs::copy(&jar, &target).is_ok()
 }
 
+/// Mods earlier versions added that stop the game from starting:
+/// Nvidium needs an older Sodium, and C2ME needs Java 25 (Minecraft 1.21.11 runs on Java 21).
+const BROKEN: [&str; 2] = ["nvidium", "c2me"];
+
+/// Takes out the mods in BROKEN, from the installed list and the mods folder.
+pub fn remove_broken(instance: &Path) {
+    let bad = |name: &str| {
+        let n = name.to_lowercase();
+        BROKEN.iter().any(|b| n.starts_with(b) || n.contains(&format!("-{b}")) || n.contains(b))
+    };
+    let old: Vec<InstalledMod> = load_installed(instance).into_iter().filter(|m| bad(&m.filename) || bad(&m.title)).collect();
+    for m in &old {
+        remove(instance, m);
+    }
+    if let Ok(entries) = fs::read_dir(instance.join("mods")) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".jar") && bad(&name) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// Installs the performance mods that aren't installed yet. Each one is only added once,
 /// so if you remove one yourself it stays removed.
 pub fn ensure_perf_pack(agent: &Agent, mc_version: &str, instance: &Path, report: crate::game::Report) -> Result<(), String> {
+    remove_broken(instance);
     ensure_pack(agent, &PERF_PACK, "overdrive-pack.json", "performance mods", mc_version, instance, report)
 }
 

@@ -65,7 +65,7 @@ struct ChangelogEntry {
 
 const CHANGELOG: &[ChangelogEntry] = &[
     ChangelogEntry {
-        version: "v0.7.5",
+        version: "v0.7.6",
         date: "Dec 1, 2026",
         title: "CurseForge, new mod cards, themes and an RTX boost",
         items: &[
@@ -73,7 +73,7 @@ const CHANGELOG: &[ChangelogEntry] = &[
             "New mod cards with a banner, author, downloads and icons on every tab",
             "In-game menu now looks like the launcher: icon sidebar, tabs and mod-style cards",
             "6 colour themes and 8 accent colours for the in-game menu and HUD",
-            "Nvidium added to Max FPS mode for RTX cards (4050, 4060 and up)",
+            "Fixed: the game not starting because of Nvidium / C2ME (removed them)",
             "Minecraft now runs on your NVIDIA GPU instead of the built-in one",
             "Leaner Java settings: less memory and smoother frames",
         ],
@@ -3214,7 +3214,7 @@ impl App {
             self,
             ry,
             "Max FPS mode",
-            "13 speed mods (Sodium, Nvidium, Lithium, C2ME...), RTX GPU, lean Java, fast settings, higher priority.",
+            "11 speed mods (Sodium, Lithium, ModernFix...), RTX GPU, lean Java, fast settings, higher priority.",
         );
         if self.switch(Rect::new(right - 52.0, ry + 22.0, 52.0, 28.0), st.perf_mods, idle) {
             update(&self.shared, |s| {

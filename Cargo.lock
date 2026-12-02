@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "overdrive-client"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "image 0.25.10",
  "macroquad",
