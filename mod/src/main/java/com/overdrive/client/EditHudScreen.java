@@ -75,7 +75,7 @@ public class EditHudScreen extends Screen {
 			int w = m.width(this.minecraft), h = m.height(this.minecraft);
 			boolean hot = m == dragging || (dragging == null && mouseX >= x && mouseX < x + w && mouseY >= y && mouseY < y + h);
 			m.draw(g, this.minecraft, x, y, true);
-			Theme.outline(g, x - 2, y - 2, w + 4, h + 4, hot ? Theme.PINK : 0x88B35CF2);
+			Theme.outline(g, x - 2, y - 2, w + 4, h + 4, hot ? Theme.PINK : Theme.alpha(Theme.PURPLE, 0x88));
 		}
 
 		String tip = "Drag parts to move them  |  turn parts on/off in the OverDrive menu";

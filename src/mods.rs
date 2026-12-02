@@ -90,13 +90,35 @@ impl Kind {
     }
 }
 
-#[derive(Clone)]
+/// Where mods come from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Source {
+    #[default]
+    Modrinth,
+    CurseForge,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Modrinth => "Modrinth",
+            Source::CurseForge => "CurseForge",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Hit {
     pub id: String,
     pub title: String,
     pub description: String,
     pub downloads: u64,
     pub icon_url: Option<String>,
+    pub author: String,
+    /// main colour of the icon (Modrinth gives one), for the card banner
+    pub color: Option<u32>,
+    pub source: Source,
+    pub page_url: Option<String>,
 }
 
 fn default_kind() -> String {
@@ -207,7 +229,7 @@ fn local_entry(kind: Kind, filename: &str, world: Option<&str>) -> InstalledMod 
     }
 }
 
-fn save_installed(instance: &Path, list: &[InstalledMod]) {
+pub(crate) fn save_installed(instance: &Path, list: &[InstalledMod]) {
     let _ = fs::create_dir_all(instance);
     if let Ok(text) = serde_json::to_string_pretty(list) {
         let _ = fs::write(list_path(instance), text);
@@ -253,6 +275,10 @@ pub fn search(agent: &Agent, kind: Kind, query: &str, mc_version: &str, offset: 
                         description: h["description"].as_str().unwrap_or("").to_string(),
                         downloads: h["downloads"].as_u64().unwrap_or(0),
                         icon_url: h["icon_url"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
+                        author: h["author"].as_str().unwrap_or_default().to_string(),
+                        color: h["color"].as_u64().map(|c| c as u32),
+                        source: Source::Modrinth,
+                        page_url: h["slug"].as_str().map(|s| format!("https://modrinth.com/project/{s}")),
                     })
                 })
                 .collect()
@@ -403,7 +429,7 @@ pub fn remove(instance: &Path, item: &InstalledMod) -> Vec<InstalledMod> {
 // ===== performance pack =====
 
 /// Mods added automatically for better FPS and less lag (Modrinth names).
-pub const PERF_PACK: [&str; 12] = [
+pub const PERF_PACK: [&str; 13] = [
     "sodium",           // much faster rendering
     "lithium",          // faster game logic
     "ferrite-core",     // less memory
@@ -416,6 +442,7 @@ pub const PERF_PACK: [&str; 12] = [
     "badoptimizations", // lots of small speed-ups
     "c2me-fabric",      // faster chunk loading on all CPU cores
     "krypton",          // faster networking
+    "nvidium",          // NVIDIA RTX cards (like the 4050 / 4060): much faster terrain; turns itself off on other GPUs
 ];
 
 /// What the OverDrive in-game mod needs: Fabric API, plus AppleSkin for saturation on the

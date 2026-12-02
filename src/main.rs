@@ -4,6 +4,7 @@
 #![windows_subsystem = "windows"]
 
 mod auth;
+mod curseforge;
 mod game;
 mod instances;
 mod mods;
@@ -63,6 +64,20 @@ struct ChangelogEntry {
 }
 
 const CHANGELOG: &[ChangelogEntry] = &[
+    ChangelogEntry {
+        version: "v0.7.5",
+        date: "Dec 1, 2026",
+        title: "CurseForge, new mod cards, themes and an RTX boost",
+        items: &[
+            "Mods page: switch between Modrinth and CurseForge (no key needed)",
+            "New mod cards with a banner, author, downloads and icons on every tab",
+            "In-game menu now looks like the launcher: icon sidebar, tabs and mod-style cards",
+            "6 colour themes and 8 accent colours for the in-game menu and HUD",
+            "Nvidium added to Max FPS mode for RTX cards (4050, 4060 and up)",
+            "Minecraft now runs on your NVIDIA GPU instead of the built-in one",
+            "Leaner Java settings: less memory and smoother frames",
+        ],
+    },
     ChangelogEntry {
         version: "v0.7.0",
         date: "Oct 21, 2026",
@@ -188,6 +203,8 @@ struct State {
 
     search_results: Vec<mods::Hit>,
     results_kind: Option<Kind>,
+    results_source: Option<mods::Source>,
+    cf_key: String,
     search_total: u64,
     search_offset: u64,
     installed: Vec<mods::InstalledMod>,
@@ -263,6 +280,8 @@ struct Settings {
     selected_instance: Option<String>,
     #[serde(default = "yes")]
     sounds: bool,
+    #[serde(default)]
+    curseforge_key: String,
 }
 
 fn yes() -> bool {
@@ -295,6 +314,7 @@ fn save_settings(s: &State) {
         last_played: s.last_played.clone(),
         selected_instance: inst.map(|i| i.id.clone()),
         sounds: s.sounds,
+        curseforge_key: s.cf_key.clone(),
     };
     let _ = std::fs::create_dir_all(game::data_dir());
     if let Ok(text) = serde_json::to_string_pretty(&settings) {
@@ -311,6 +331,20 @@ fn open_url(url: &str) {
         cmd.creation_flags(0x0800_0000); // no black window
     }
     let _ = cmd.spawn();
+}
+
+/// Text on the Windows clipboard (used to paste the CurseForge key).
+fn read_clipboard() -> Option<String> {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-Command", "Get-Clipboard -Raw"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 fn open_folder(path: &Path) {
@@ -610,12 +644,12 @@ fn start_play(shared: Shared, account: auth::Account, inst: Instance, perf_mods:
     });
 }
 
-fn start_search(shared: Shared, kind: Kind, query: String, version: String, offset: u64) {
+fn start_search(shared: Shared, source: mods::Source, cf_key: String, kind: Kind, query: String, version: String, offset: u64) {
     update(&shared, |s| {
         s.mods_busy = true;
-        s.mods_status = "Searching Modrinth...".into();
+        s.mods_status = format!("Searching {}...", source.label());
         s.mods_status_error = false;
-        if s.results_kind != Some(kind) {
+        if s.results_kind != Some(kind) || s.results_source != Some(source) {
             s.search_results.clear();
             s.search_total = 0;
             s.search_offset = 0;
@@ -623,7 +657,10 @@ fn start_search(shared: Shared, kind: Kind, query: String, version: String, offs
     });
     std::thread::spawn(move || {
         let agent = auth::agent();
-        let result = mods::search(&agent, kind, &query, &version, offset);
+        let result = match source {
+            mods::Source::Modrinth => mods::search(&agent, kind, &query, &version, offset),
+            mods::Source::CurseForge => curseforge::search(&agent, cf_key.trim(), kind, &query, &version, offset, mods::PAGE_SIZE),
+        };
         update(&shared, |s| {
             s.mods_busy = false;
             match result {
@@ -631,10 +668,11 @@ fn start_search(shared: Shared, kind: Kind, query: String, version: String, offs
                     s.mods_status = if hits.is_empty() {
                         format!("No {} found for Minecraft {version}", kind.label().to_lowercase())
                     } else {
-                        format!("{total} found")
+                        format!("{total} found on {}", source.label())
                     };
                     s.search_results = hits;
                     s.results_kind = Some(kind);
+                    s.results_source = Some(source);
                     s.search_total = total;
                     s.search_offset = offset;
                 }
@@ -647,7 +685,7 @@ fn start_search(shared: Shared, kind: Kind, query: String, version: String, offs
     });
 }
 
-fn start_install(shared: Shared, kind: Kind, hit: mods::Hit, dir: PathBuf, version: String, world: Option<String>) {
+fn start_install(shared: Shared, cf_key: String, kind: Kind, hit: mods::Hit, dir: PathBuf, version: String, world: Option<String>) {
     update(&shared, |s| {
         s.mods_busy = true;
         s.mods_status = format!("Installing {}...", hit.title);
@@ -655,7 +693,10 @@ fn start_install(shared: Shared, kind: Kind, hit: mods::Hit, dir: PathBuf, versi
     });
     std::thread::spawn(move || {
         let agent = auth::agent();
-        let result = mods::install(&agent, kind, &hit.id, &hit.title, hit.icon_url.clone(), &version, &dir, world.clone());
+        let result = match hit.source {
+            mods::Source::Modrinth => mods::install(&agent, kind, &hit.id, &hit.title, hit.icon_url.clone(), &version, &dir, world.clone()),
+            mods::Source::CurseForge => curseforge::install(&agent, cf_key.trim(), kind, &hit.id, &hit.title, hit.icon_url.clone(), &version, &dir, world.clone()),
+        };
         update(&shared, |s| {
             s.mods_busy = false;
             match result {
@@ -1230,6 +1271,44 @@ fn icon_gear(cx: f32, cy: f32, c: Color) {
     draw_circle(cx, cy, 4.0, BG);
 }
 
+/// Small icon for each kind of content (about 16px).
+fn kind_icon(kind: Kind, cx: f32, cy: f32, c: Color) {
+    match kind {
+        Kind::Mod => {
+            // puzzle piece
+            draw_rectangle(cx - 7.0, cy - 5.0, 12.0, 12.0, c);
+            draw_circle(cx - 1.0, cy - 6.0, 3.0, c);
+            draw_circle(cx + 6.0, cy + 1.0, 3.0, c);
+        }
+        Kind::ResourcePack => {
+            // picture with a mountain
+            draw_rectangle_lines(cx - 8.0, cy - 7.0, 16.0, 14.0, 2.0, c);
+            draw_triangle(vec2(cx - 6.0, cy + 5.0), vec2(cx - 1.0, cy - 2.0), vec2(cx + 4.0, cy + 5.0), c);
+            draw_circle(cx + 4.0, cy - 3.0, 1.8, c);
+        }
+        Kind::Shader => {
+            // sun
+            draw_circle(cx, cy, 4.5, c);
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::PI / 4.0;
+                draw_line(cx + a.cos() * 6.5, cy + a.sin() * 6.5, cx + a.cos() * 9.0, cy + a.sin() * 9.0, 2.0, c);
+            }
+        }
+        Kind::DataPack => {
+            // box
+            draw_rectangle_lines(cx - 7.0, cy - 6.0, 14.0, 13.0, 2.0, c);
+            draw_line(cx - 7.0, cy - 2.0, cx + 7.0, cy - 2.0, 2.0, c);
+            draw_rectangle(cx - 2.0, cy - 2.0, 4.0, 4.0, c);
+        }
+    }
+}
+
+fn icon_download(cx: f32, cy: f32, c: Color) {
+    draw_line(cx, cy - 6.0, cx, cy + 2.0, 2.0, c);
+    draw_triangle(vec2(cx - 4.5, cy), vec2(cx + 4.5, cy), vec2(cx, cy + 5.0), c);
+    draw_line(cx - 6.0, cy + 6.5, cx + 6.0, cy + 6.5, 2.0, c);
+}
+
 fn arrow(cx: f32, cy: f32, up: bool, c: Color) {
     if up {
         draw_triangle(vec2(cx - 6.0, cy + 3.0), vec2(cx + 6.0, cy + 3.0), vec2(cx, cy - 4.0), c);
@@ -1263,6 +1342,7 @@ enum Focus {
     Search,
     Name,
     AddFriend,
+    CfKey,
 }
 
 /// The "New instance" / "Edit instance" window.
@@ -1290,6 +1370,7 @@ struct App {
 
     page: Page,
     kind: Kind,
+    source: mods::Source,
     search_text: String,
     search_query: String,
     focus: Focus,
@@ -1576,7 +1657,7 @@ impl App {
         if self.kind.needs_fabric() && !inst.fabric {
             return;
         }
-        start_search(self.shared.clone(), self.kind, self.search_query.clone(), inst.version, 0);
+        start_search(self.shared.clone(), self.source, st.cf_key.clone(), self.kind, self.search_query.clone(), inst.version, 0);
     }
 
     fn open_page(&mut self, page: Page, st: &State) {
@@ -2380,7 +2461,7 @@ impl App {
         }
     }
 
-    // ----- mods / texture packs / shaders / data packs (find new ones) -----
+    // ----- mods / texture packs / shaders / data packs (Modrinth or CurseForge) -----
 
     fn draw_mods(&mut self, st: &State, x: f32, y: f32, w: f32, h: f32) {
         card(x, y, w, h, 14.0, PANEL);
@@ -2391,54 +2472,92 @@ impl App {
         let dir = instances::dir(&inst.id);
         let version = inst.version.clone();
         let kind = self.kind;
+        let source = self.source;
 
-        // tabs + search
-        let tab_w = ((w - 44.0 - 16.0 - 110.0 - 280.0 - 30.0) / 4.0).clamp(104.0, 160.0);
-        for (i, k) in Kind::ALL.iter().enumerate() {
-            let r = Rect::new(x + 22.0 + i as f32 * (tab_w + 10.0), y + 18.0, tab_w, 44.0);
-            if self.toggle(k.label(), r, *k == kind, !st.mods_busy) {
-                self.kind = *k;
+        // Modrinth | CurseForge
+        let mut sx = x + 22.0;
+        for src in [mods::Source::Modrinth, mods::Source::CurseForge] {
+            let label = src.label();
+            let bw = self.tw(label, 15.0, true) + 50.0;
+            let r = Rect::new(sx, y + 16.0, bw, 38.0);
+            let active = src == source;
+            let hover = self.hovered(r) && !st.mods_busy;
+            if active {
+                rrect(r.x, r.y, r.w, r.h, 10.0, PANEL3);
+            } else if hover {
+                rrect(r.x, r.y, r.w, r.h, 10.0, PANEL2);
+            }
+            let dot = match src {
+                mods::Source::Modrinth => Color::new(0.11, 0.85, 0.42, 1.0),
+                mods::Source::CurseForge => Color::new(0.95, 0.39, 0.21, 1.0),
+            };
+            let c = if active { dot } else { Color::new(dot.r, dot.g, dot.b, 0.45) };
+            draw_circle(r.x + 20.0, r.y + 19.0, 9.0, c);
+            draw_circle(r.x + 20.0, r.y + 19.0, 4.0, if active { PANEL3 } else { PANEL });
+            self.text(label, r.x + 36.0, r.y + 25.0, 15.0, if active { TEXT } else { MUTED }, true);
+            if self.hit(hover && !active) {
+                self.source = src;
                 self.refresh_content(st);
             }
+            sx += bw + 6.0;
         }
-        let sx = x + 22.0 + 4.0 * (tab_w + 10.0) + 6.0;
-        let sr = Rect::new(sx, y + 18.0, x + w - 22.0 - 110.0 - 10.0 - sx, 44.0);
-        let search_text = self.search_text.clone();
-        self.text_box(sr, &search_text, &format!("Search {}...", kind.label().to_lowercase()), Focus::Search);
-        let enter = self.focus == Focus::Search && !self.blocked && is_key_pressed(KeyCode::Enter);
-        let go = self.button("Search", Rect::new(sr.x + sr.w + 10.0, y + 18.0, 110.0, 44.0), Btn::Primary, !st.mods_busy);
-        if (go || enter) && !st.mods_busy {
-            self.search_query = self.search_text.clone();
-            self.results_scroll = 0;
-            start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), 0);
-        }
-
         let sub = format!(
             "Adding to {}  -  Minecraft {}  -  {}",
             inst.name,
             inst.version,
             if inst.fabric { "Fabric" } else { "Vanilla" }
         );
-        let sub = self.fit(&sub, 13.0, w * 0.55, false);
-        self.text(&sub, x + 24.0, y + 84.0, 13.0, MUTED, false);
-        if !st.mods_status.is_empty() {
-            let status = self.fit(&st.mods_status, 13.0, w * 0.4, false);
-            self.text_right(&status, x + w - 22.0, y + 84.0, 13.0, if st.mods_status_error { ERR } else { PINK }, false);
+        let sub = self.fit(&sub, 13.0, x + w - 22.0 - sx - 20.0, false);
+        self.text_right(&sub, x + w - 22.0, y + 40.0, 13.0, MUTED, false);
+
+        // tabs with icons + search
+        let ty = y + 66.0;
+        let tab_w = ((w - 44.0 - 16.0 - 110.0 - 260.0 - 30.0) / 4.0).clamp(118.0, 170.0);
+        for (i, k) in Kind::ALL.iter().enumerate() {
+            let r = Rect::new(x + 22.0 + i as f32 * (tab_w + 10.0), ty, tab_w, 42.0);
+            let active = *k == kind;
+            let hover = self.hovered(r) && !st.mods_busy;
+            if active {
+                grad_rrect(r.x, r.y, r.w, r.h, 10.0, PINK, ACCENT);
+            } else {
+                rrect(r.x, r.y, r.w, r.h, 10.0, if hover { PANEL3 } else { PANEL2 });
+            }
+            let c = if active { WHITE } else if hover { TEXT } else { MUTED };
+            let label = k.label();
+            let lw = self.tw(label, 14.0, true);
+            let cx = r.x + (r.w - lw - 26.0) / 2.0;
+            kind_icon(*k, cx + 9.0, r.y + 21.0, c);
+            self.text(label, cx + 26.0, r.y + 26.0, 14.0, c, true);
+            if self.hit(hover && !active) {
+                self.kind = *k;
+                self.refresh_content(st);
+            }
+        }
+        let tx = x + 22.0 + 4.0 * (tab_w + 10.0) + 6.0;
+        let sr = Rect::new(tx, ty, x + w - 22.0 - 110.0 - 10.0 - tx, 42.0);
+        let search_text = self.search_text.clone();
+        self.text_box(sr, &search_text, &format!("Search {}...", kind.label().to_lowercase()), Focus::Search);
+        let enter = self.focus == Focus::Search && !self.blocked && is_key_pressed(KeyCode::Enter);
+        let go = self.button("Search", Rect::new(sr.x + sr.w + 10.0, ty, 110.0, 42.0), Btn::Primary, !st.mods_busy);
+        if (go || enter) && !st.mods_busy {
+            self.search_query = self.search_text.clone();
+            self.results_scroll = 0;
+            start_search(self.shared.clone(), source, st.cf_key.clone(), kind, self.search_query.clone(), version.clone(), 0);
         }
 
+        let gy = ty + 58.0;
         if kind.needs_fabric() && !inst.fabric {
-            let ny = y + 108.0;
-            rrect(x + 22.0, ny, w - 44.0, 120.0, 12.0, PANEL2);
-            self.text(&format!("{} need Fabric", kind.label()), x + 44.0, ny + 40.0, 20.0, TEXT, true);
+            rrect(x + 22.0, gy, w - 44.0, 120.0, 12.0, PANEL2);
+            self.text(&format!("{} need Fabric", kind.label()), x + 44.0, gy + 40.0, 20.0, TEXT, true);
             self.text(
                 &format!("\"{}\" uses Vanilla. Switch it to Fabric to add {}.", inst.name, kind.label().to_lowercase()),
                 x + 44.0,
-                ny + 66.0,
+                gy + 66.0,
                 14.0,
                 MUTED,
                 false,
             );
-            if self.button("Switch to Fabric", Rect::new(x + w - 44.0 - 180.0, ny + 40.0, 180.0, 42.0), Btn::Primary, !st.running) {
+            if self.button("Switch to Fabric", Rect::new(x + w - 44.0 - 180.0, gy + 40.0, 180.0, 42.0), Btn::Primary, !st.running) {
                 let id = inst.id.clone();
                 update(&self.shared, |s| {
                     if let Some(i) = s.instances.iter_mut().find(|i| i.id == id) {
@@ -2455,15 +2574,14 @@ impl App {
             }
             return;
         }
-
-        // grid of results
-        let results: &[mods::Hit] = if st.results_kind == Some(kind) { &st.search_results } else { &[] };
-        let gy = y + 100.0;
-        let gb = y + h - 66.0;
-        let gap = 14.0;
-        let cols = (((w - 44.0 + gap) / (320.0 + gap)).floor() as usize).max(1);
+        // cards
+        let same = st.results_kind == Some(kind) && st.results_source == Some(source);
+        let results: &[mods::Hit] = if same { &st.search_results } else { &[] };
+        let gb = y + h - 62.0;
+        let gap = 16.0;
+        let cols = (((w - 44.0 + gap) / (290.0 + gap)).floor() as usize).max(1);
         let cw = (w - 44.0 - gap * (cols as f32 - 1.0)) / cols as f32;
-        let card_h = 118.0;
+        let card_h = 232.0;
         let rows_visible = (((gb - gy + gap) / (card_h + gap)).floor() as usize).max(1);
         let total_rows = results.len().div_ceil(cols);
         let max_scroll = total_rows.saturating_sub(rows_visible);
@@ -2475,68 +2593,120 @@ impl App {
             }
             let cx = x + 22.0 + (i % cols) as f32 * (cw + gap);
             let cy = gy + (row - self.results_scroll) as f32 * (card_h + gap);
-            let r = Rect::new(cx, cy, cw, card_h);
-            rrect(r.x, r.y, r.w, r.h, 12.0, if self.hovered(r) { PANEL3 } else { PANEL2 });
-            self.draw_icon(hit.icon_url.as_deref(), &hit.title, cx + 12.0, cy + 12.0, 64.0);
-            let tx = cx + 90.0;
-            let title = self.fit(&hit.title, 16.0, cw - 102.0, true);
-            self.text(&title, tx, cy + 30.0, 16.0, TEXT, true);
-            let downloads = if hit.downloads >= 1_000_000 {
-                format!("{:.1}M downloads", hit.downloads as f64 / 1_000_000.0)
-            } else {
-                format!("{}K downloads", hit.downloads / 1_000)
-            };
-            self.text(&downloads, tx, cy + 48.0, 12.0, PINK, false);
-            let lines = self.wrap(&hit.description, 13.0, cw - 102.0, false);
-            if let Some(l) = lines.first() {
-                self.text(l, tx, cy + 70.0, 13.0, MUTED, false);
-            }
-            if let Some(l) = lines.get(1) {
-                let l = self.fit(l, 13.0, cw - 102.0 - 112.0, false);
-                self.text(&l, tx, cy + 88.0, 13.0, MUTED, false);
-            }
             let installed = kind != Kind::DataPack && st.installed.iter().any(|m| m.project_id == hit.id);
-            let label = if installed {
-                "Installed"
-            } else if kind == Kind::DataPack {
-                "Add"
-            } else {
-                "Install"
-            };
-            let style = if installed { Btn::Secondary } else { Btn::Primary };
-            if self.button(label, Rect::new(cx + cw - 12.0 - 100.0, cy + card_h - 12.0 - 32.0, 100.0, 32.0), style, !installed && !st.mods_busy) {
-                if kind == Kind::DataPack {
-                    update(&self.shared, |s| s.pending_datapack = Some(PendingPack::Hit(hit.clone())));
-                    self.world_scroll = 0;
-                } else {
-                    start_install(self.shared.clone(), kind, hit.clone(), dir.clone(), version.clone(), None);
-                }
-            }
+            self.mod_card(st, hit, Rect::new(cx, cy, cw, card_h), installed, &dir, &version, kind, source);
         }
         if results.is_empty() {
-            let msg = if st.mods_busy { "Loading..." } else { "Nothing found. Try another search." };
-            self.text(msg, x + 24.0, gy + 30.0, 15.0, MUTED, false);
+            let msg = if st.mods_busy {
+                format!("Loading from {}...", source.label())
+            } else {
+                "Nothing found. Try another search.".to_string()
+            };
+            self.text(&msg, x + 24.0, gy + 30.0, 15.0, MUTED, false);
         }
         self.scrollbar(x + w - 10.0, gy, gb - gy, self.results_scroll, rows_visible, total_rows);
 
-        // <- Page ->
+        // status + <- Page ->
+        if !st.mods_status.is_empty() {
+            let status = self.fit(&st.mods_status, 13.0, w * 0.3, false);
+            self.text(&status, x + 24.0, y + h - 28.0, 13.0, if st.mods_status_error { ERR } else { MUTED }, false);
+        }
         let page_size = mods::PAGE_SIZE;
-        let total = if st.results_kind == Some(kind) { st.search_total } else { 0 };
-        let offset = if st.results_kind == Some(kind) { st.search_offset } else { 0 };
+        let total = if same { st.search_total } else { 0 };
+        let offset = if same { st.search_offset } else { 0 };
         let page = offset / page_size + 1;
         let pages = total.div_ceil(page_size).max(1);
-        let py = y + h - 54.0;
+        let py = y + h - 50.0;
         let mid = x + w / 2.0;
-        if self.button("<", Rect::new(mid - 120.0, py, 48.0, 38.0), Btn::Secondary, offset > 0 && !st.mods_busy) {
+        if self.button("<", Rect::new(mid - 120.0, py, 44.0, 36.0), Btn::Secondary, offset > 0 && !st.mods_busy) {
             self.results_scroll = 0;
-            start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), offset - page_size);
+            start_search(self.shared.clone(), source, st.cf_key.clone(), kind, self.search_query.clone(), version.clone(), offset - page_size);
         }
-        self.text_center(&format!("Page {page} of {pages}"), mid, py + 25.0, 15.0, TEXT, true);
+        self.text_center(&format!("Page {page} of {pages}"), mid, py + 24.0, 15.0, TEXT, true);
         let has_next = offset + page_size < total;
-        if self.button(">", Rect::new(mid + 72.0, py, 48.0, 38.0), Btn::Secondary, has_next && !st.mods_busy) {
+        if self.button(">", Rect::new(mid + 76.0, py, 44.0, 36.0), Btn::Secondary, has_next && !st.mods_busy) {
             self.results_scroll = 0;
-            start_search(self.shared.clone(), kind, self.search_query.clone(), version.clone(), offset + page_size);
+            start_search(self.shared.clone(), source, st.cf_key.clone(), kind, self.search_query.clone(), version.clone(), offset + page_size);
         }
+    }
+
+    /// A Modrinth-style card: blurred banner with the icon, name, author, text, downloads, button.
+    #[allow(clippy::too_many_arguments)]
+    fn mod_card(&mut self, st: &State, hit: &mods::Hit, r: Rect, installed: bool, dir: &Path, version: &str, kind: Kind, source: mods::Source) {
+        let hover = self.hovered(r);
+        rrect(r.x + 1.0, r.y + 4.0, r.w - 2.0, r.h, 14.0, SHADOW);
+        rrect(r.x, r.y, r.w, r.h, 14.0, if hover { PANEL3 } else { PANEL2 });
+        // banner
+        let bh = 92.0;
+        let tint = hit
+            .color
+            .map(|c| Color::from_rgba(((c >> 16) & 255) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8, 255))
+            .unwrap_or(ACCENT);
+        grad_rrect(r.x, r.y, r.w, bh, 14.0, mix(tint, PANEL, 0.55), mix(tint, PANEL, 0.8));
+        draw_rectangle(r.x, r.y + bh - 14.0, r.w, 14.0, mix(tint, PANEL, 0.8));
+        if let Some(url) = &hit.icon_url {
+            if let Some(tex) = self.icons.get(url) {
+                // big, soft copy of the icon behind (blurry because it's stretched)
+                draw_texture_ex(
+                    tex,
+                    r.x,
+                    r.y,
+                    Color::new(1.0, 1.0, 1.0, 0.28),
+                    DrawTextureParams {
+                        dest_size: Some(vec2(r.w, bh)),
+                        source: Some(Rect::new(0.0, 40.0, 128.0, 48.0)),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        draw_rectangle(r.x, r.y + bh - 1.0, r.w, 1.0, Color::new(0.0, 0.0, 0.0, 0.25));
+        self.draw_icon(hit.icon_url.as_deref(), &hit.title, r.x + r.w / 2.0 - 32.0, r.y + bh / 2.0 - 32.0, 64.0);
+
+        // text
+        let tx = r.x + 16.0;
+        let title = self.fit(&hit.title, 18.0, r.w - 32.0, true);
+        self.text(&title, tx, r.y + bh + 30.0, 18.0, TEXT, true);
+        if !hit.author.is_empty() {
+            let by = self.fit(&format!("by {}", hit.author), 13.0, r.w - 32.0, false);
+            self.text(&by, tx, r.y + bh + 50.0, 13.0, MUTED, false);
+        }
+        let lines = self.wrap(&hit.description, 13.0, r.w - 32.0, false);
+        for (j, l) in lines.iter().take(2).enumerate() {
+            let l = if j == 1 && lines.len() > 2 { self.fit(&format!("{l}..."), 13.0, r.w - 32.0, false) } else { l.clone() };
+            self.text(&l, tx, r.y + bh + 74.0 + j as f32 * 18.0, 13.0, mix(TEXT, MUTED, 0.4), false);
+        }
+        // bottom row
+        let by = r.y + r.h - 34.0;
+        icon_download(tx + 6.0, by + 14.0, MUTED);
+        let downloads = if hit.downloads >= 1_000_000 {
+            format!("{:.1}M", hit.downloads as f64 / 1_000_000.0)
+        } else if hit.downloads >= 1_000 {
+            format!("{}K", hit.downloads / 1_000)
+        } else {
+            hit.downloads.to_string()
+        };
+        self.text(&downloads, tx + 18.0, by + 19.0, 13.0, MUTED, false);
+        let label = if installed {
+            "Installed"
+        } else if kind == Kind::DataPack {
+            "Add"
+        } else {
+            "Install"
+        };
+        let br = Rect::new(r.x + r.w - 16.0 - 104.0, by, 104.0, 28.0);
+        if installed {
+            rrect(br.x, br.y, br.w, br.h, 14.0, Color::new(ACCENT.r, ACCENT.g, ACCENT.b, 0.18));
+            self.text_center("Installed", br.x + br.w / 2.0, br.y + 19.0, 13.0, PINK, true);
+        } else if self.button(label, br, Btn::Primary, !st.mods_busy) {
+            if kind == Kind::DataPack {
+                update(&self.shared, |s| s.pending_datapack = Some(PendingPack::Hit(hit.clone())));
+                self.world_scroll = 0;
+            } else {
+                start_install(self.shared.clone(), st.cf_key.clone(), kind, hit.clone(), dir.to_path_buf(), version.to_string(), None);
+            }
+        }
+        let _ = source;
     }
 
     // ----- shop -----
@@ -3044,7 +3214,7 @@ impl App {
             self,
             ry,
             "Max FPS mode",
-            "12 speed mods (Sodium, Lithium, C2ME and more), fast game settings, tuned Java and higher priority.",
+            "13 speed mods (Sodium, Nvidium, Lithium, C2ME...), RTX GPU, lean Java, fast settings, higher priority.",
         );
         if self.switch(Rect::new(right - 52.0, ry + 22.0, 52.0, 28.0), st.perf_mods, idle) {
             update(&self.shared, |s| {
@@ -3072,6 +3242,33 @@ impl App {
         if self.switch(Rect::new(right - 52.0, ry + 22.0, 52.0, 28.0), st.sounds, true) {
             update(&self.shared, |s| {
                 s.sounds = !s.sounds;
+                save_settings(s);
+            });
+        }
+        ry += row_h;
+
+        row(self, ry, "Own CurseForge key", "Optional. CurseForge already works for everyone - only add a key if you have your own.");
+        let masked: String = if st.cf_key.is_empty() {
+            String::new()
+        } else if self.focus == Focus::CfKey {
+            st.cf_key.clone()
+        } else {
+            let tail: String = st.cf_key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("{}{}", "*".repeat(st.cf_key.len().saturating_sub(4).min(16)), tail)
+        };
+        self.text_box(Rect::new(right - 470.0, ry + 16.0, 220.0, 40.0), &masked, "Optional", Focus::CfKey);
+        if self.button("Paste", Rect::new(right - 240.0, ry + 16.0, 100.0, 40.0), Btn::Secondary, true) {
+            if let Some(text) = read_clipboard() {
+                let key: String = text.trim().chars().filter(|c| !c.is_whitespace()).take(120).collect();
+                update(&self.shared, |s| {
+                    s.cf_key = key;
+                    save_settings(s);
+                });
+            }
+        }
+        if self.button("Clear", Rect::new(right - 130.0, ry + 16.0, 130.0, 40.0), Btn::Flat, !st.cf_key.is_empty()) {
+            update(&self.shared, |s| {
+                s.cf_key.clear();
                 save_settings(s);
             });
         }
@@ -3314,7 +3511,7 @@ impl App {
             update(&self.shared, |s| s.pending_datapack = None);
             match pending {
                 PendingPack::Hit(hit) => {
-                    start_install(self.shared.clone(), Kind::DataPack, hit, dir, inst.version.clone(), Some(world))
+                    start_install(self.shared.clone(), st.cf_key.clone(), Kind::DataPack, hit, dir, inst.version.clone(), Some(world))
                 }
                 PendingPack::Files(files) => {
                     start_add_local(self.shared.clone(), Kind::DataPack, dir, inst.version.clone(), files, Some(world))
@@ -3375,6 +3572,7 @@ async fn main() {
         hud_mods: settings.hud_mods,
         ram_mb: settings.ram_mb.clamp(1024, 16384),
         sounds: settings.sounds,
+        cf_key: settings.curseforge_key.clone(),
         last_played: settings.last_played.clone(),
         ..Default::default()
     }));
@@ -3393,6 +3591,7 @@ async fn main() {
         icons: HashMap::new(),
         page: Page::Home,
         kind: Kind::Mod,
+        source: mods::Source::Modrinth,
         search_text: String::new(),
         search_query: String::new(),
         focus: Focus::None,
@@ -3432,6 +3631,12 @@ async fn main() {
             match app.focus {
                 Focus::Search if app.search_text.len() < 60 => app.search_text.push(c),
                 Focus::AddFriend if app.friend_name.len() < 16 && (c.is_ascii_alphanumeric() || c == '_') => app.friend_name.push(c),
+                Focus::CfKey if !c.is_whitespace() => update(&shared, |s| {
+                    if s.cf_key.len() < 120 {
+                        s.cf_key.push(c);
+                        save_settings(s);
+                    }
+                }),
                 Focus::Name => {
                     if let Some(e) = &mut app.edit {
                         if e.name.chars().count() < 32 {
@@ -3455,6 +3660,10 @@ async fn main() {
                 Focus::AddFriend => {
                     app.friend_name.pop();
                 }
+                Focus::CfKey => update(&shared, |s| {
+                    s.cf_key.pop();
+                    save_settings(s);
+                }),
                 Focus::None => {}
             }
         }

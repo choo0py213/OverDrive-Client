@@ -482,8 +482,11 @@ pub fn launch(
 
     // Java tuned for smooth FPS: G1 garbage collector with short pauses, so the game
     // doesn't stutter when it cleans up memory.
-    let mut args: Vec<String> = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{}M", (ram_mb / 2).clamp(1024, 4096))];
+    // Starts small (less memory used) and only grows when the game needs it.
+    let mut args: Vec<String> = vec![format!("-Xmx{ram_mb}M"), format!("-Xms{}M", (ram_mb / 4).clamp(512, 1024))];
     for flag in [
+        "-XX:+IgnoreUnrecognizedVMOptions", // newer flags below are skipped on older Java
+        "-XX:+UseCompactObjectHeaders",     // Java 25+: ~10-20% less memory
         "-XX:+UnlockExperimentalVMOptions",
         "-XX:+UseG1GC",
         "-XX:G1NewSizePercent=20",
@@ -506,6 +509,7 @@ pub fn launch(
     report(format!("Starting Minecraft {version_id}..."), None);
     let log = File::create(base.join("overdrive-game.log")).map_err(|e| e.to_string())?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
+    prefer_nvidia_gpu(&java);
     let mut cmd = Command::new(&java);
     cmd.args(&args).current_dir(&game_dir).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
     #[cfg(windows)]
@@ -554,4 +558,43 @@ pub fn apply_fps_settings(game_dir: &Path) {
     if std::fs::write(&file, lines.join("\n") + "\n").is_ok() && first_time {
         let _ = std::fs::write(&marker, "OverDrive set the Max FPS settings once. Delete this file to set them again.\n");
     }
+}
+
+/// Laptops with an RTX 4050 / 4060 also have a weaker built-in GPU, and Windows often runs
+/// Java on the weak one. This tells Windows to always use the high-performance (NVIDIA) GPU
+/// for Minecraft's Java - the same as Settings > System > Display > Graphics > High performance.
+pub fn prefer_nvidia_gpu(java: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let path = java.to_string_lossy().to_string();
+        let mut targets = vec![path.clone()];
+        // set it for both java.exe and javaw.exe in the same folder
+        if path.to_lowercase().ends_with("javaw.exe") {
+            targets.push(path[..path.len() - 9].to_string() + "java.exe");
+        } else if path.to_lowercase().ends_with("java.exe") {
+            targets.push(path[..path.len() - 8].to_string() + "javaw.exe");
+        }
+        for exe in targets {
+            let _ = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences",
+                    "/v",
+                    &exe,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    "GpuPreference=2;",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = java;
 }

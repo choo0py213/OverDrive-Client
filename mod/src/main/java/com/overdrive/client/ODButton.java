@@ -30,7 +30,8 @@ public class ODButton extends Button {
 		if (toggle == null) {
 			// normal button
 			if (primary) {
-				g.fillGradient(x + 1, y, x + w - 1, y + h, hover ? 0xFFFF9BE6 : Theme.PINK, hover ? 0xFFC77CFF : Theme.PURPLE);
+				Theme.accentBox(g, x, y, w, h);
+				if (hover) Theme.box(g, x, y, w, h, 0x30FFFFFF);
 			} else {
 				Theme.box(g, x, y, w, h, hover ? Theme.PANEL3 : Theme.PANEL2);
 			}
@@ -41,7 +42,7 @@ public class ODButton extends Button {
 		// module tile
 		boolean on = toggle.getAsBoolean();
 		Theme.box(g, x, y, w, h, hover ? Theme.PANEL3 : Theme.PANEL2);
-		if (on) Theme.outline(g, x, y, w, h, 0xAAF07CD8);
+		if (on) Theme.outline(g, x, y, w, h, Theme.alpha(Theme.PINK, 0xAA));
 		g.drawString(f, getMessage().getString(), x + 7, y + 7, Theme.TEXT, true);
 		if (subtitle != null && !subtitle.isEmpty()) {
 			String s = subtitle;
@@ -51,9 +52,9 @@ public class ODButton extends Button {
 		int pw = 26, ph = 11;
 		int px = x + 7, py = y + h - ph - 6;
 		if (on) {
-			g.fillGradient(px + 1, py, px + pw - 1, py + ph, Theme.PINK, Theme.PURPLE);
+			Theme.accentBox(g, px, py, pw, ph);
 		} else {
-			Theme.box(g, px, py, pw, ph, 0xFF4A3868);
+			Theme.box(g, px, py, pw, ph, Theme.PANEL3);
 		}
 		g.drawCenteredString(f, on ? "ON" : "OFF", px + pw / 2, py + 2, on ? 0xFFFFFFFF : Theme.MUTED);
 	}

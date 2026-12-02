@@ -27,6 +27,7 @@ public class OverDriveClient implements ClientModInitializer {
 	@Override
 	public void onInitializeClient() {
 		Config.load();
+		Theme.load();
 
 		KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "overdrive"));
 		openMenu = KeyBindingHelper.registerKeyBinding(new KeyMapping(

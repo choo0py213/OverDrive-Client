@@ -53,6 +53,8 @@ export default {
       if (url.pathname.startsWith("/friends/") && request.method === "POST") return await friends(request, env, url.pathname.slice(9));
       if (url.pathname.startsWith("/party/") && request.method === "POST") return await party(request, env, url.pathname.slice(7));
       if (url.pathname.startsWith("/player/") && request.method === "GET") return await publicPlayer(url, env);
+      if (url.pathname.startsWith("/cf/v1/") && request.method === "GET") return await curseforgeApi(url, env);
+      if (url.pathname === "/cf/file" && request.method === "GET") return await curseforgeFile(url, env);
       if (url.pathname === "/thanks") return thanks();
       if (url.pathname === "/") return json({ ok: true, name: "OverDrive Shop" });
       return json({ error: "Not found" }, 404);
@@ -61,6 +63,55 @@ export default {
     }
   },
 };
+
+// ---------- CurseForge (the key stays here, so players never need one) ----------
+
+const CF_API = "https://api.curseforge.com/v1";
+// only the read-only calls the launcher uses
+const CF_PATHS = [/^\/mods\/search$/, /^\/mods\/\d+$/, /^\/mods\/\d+\/files$/, /^\/mods\/\d+\/files\/\d+$/];
+
+function cfKey(env) {
+  return (env.CF_API_KEY || "").trim();
+}
+
+async function curseforgeApi(url, env) {
+  const key = cfKey(env);
+  if (!key) return json({ error: "CurseForge isn't set up on the OverDrive server yet" }, 503);
+  const path = url.pathname.slice("/cf/v1".length);
+  if (!CF_PATHS.some((r) => r.test(path))) return json({ error: "Not allowed" }, 403);
+  const target = CF_API + path + url.search;
+  const cache = caches.default;
+  const cacheKey = new Request("https://cf-cache.overdrive" + path + url.search);
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit;
+  const r = await fetch(target, { headers: { "x-api-key": key, Accept: "application/json" } });
+  const body = await r.text();
+  const res = new Response(body, {
+    status: r.status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" },
+  });
+  if (r.ok) await cache.put(cacheKey, res.clone());
+  return res;
+}
+
+async function curseforgeFile(url, env) {
+  const u = url.searchParams.get("u") || "";
+  let target;
+  try {
+    target = new URL(u);
+  } catch {
+    return json({ error: "Bad link" }, 400);
+  }
+  // only CurseForge's own download servers
+  if (target.protocol !== "https:" || !/(^|\.)forgecdn\.net$/.test(target.hostname)) return json({ error: "Not allowed" }, 403);
+  const key = cfKey(env);
+  const r = await fetch(target.toString(), { headers: key ? { "x-api-key": key } : {} });
+  if (!r.ok) return json({ error: "CurseForge download failed (" + r.status + ")" }, 502);
+  const headers = { "Content-Type": "application/java-archive" };
+  const len = r.headers.get("Content-Length");
+  if (len) headers["Content-Length"] = len;
+  return new Response(r.body, { status: 200, headers });
+}
 
 // ---------- helpers ----------
 
